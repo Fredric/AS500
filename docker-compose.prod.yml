@@ -31,6 +31,11 @@ services:
       # file, where it's published straight to the host for curl-testing);
       # see client/src/world/useWorldSocket.ts.
       - "127.0.0.1:3006:3006"
+    volumes:
+      # Uploaded My Documents files. Without a volume they lived in the
+      # container's own filesystem and were lost on every recreate. as500-docs
+      # mounts the same volume read-only at the same path to ingest them.
+      - as500_documents:/app/server/data/documents
     depends_on:
       postgres:
         condition: service_healthy
@@ -53,10 +58,15 @@ services:
       DOCS_INGEST_KEY: ${DOCS_INGEST_KEY}
       # Optional: drop knowledge_search results below this reranker relevance (0..1).
       DOCS_MIN_RELEVANCE: ${DOCS_MIN_RELEVANCE:-}
+      # Ingest monitor reads original uploads from here (default /app/data/documents is the dev path).
+      MONITOR_UPLOAD_ROOT: /app/server/data/documents
     restart: unless-stopped
 
 volumes:
   postgres_data:
+  as500_documents:
+    # Fixed name so the as500-docs compose project can mount it as external.
+    name: as500_documents
 
 networks:
   default:

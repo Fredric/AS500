@@ -555,7 +555,10 @@ export async function saveUploadedFile(params: {
     .returning();
 
   if (detected.fileType === 'pdf' || detected.fileType === 'image') {
-    enqueueIngest({ documentItemId: item.id, userId: params.userId }).catch(() => {});
+    enqueueIngest({ documentItemId: item.id, userId: params.userId }).catch((err) => {
+      // The item stays 'pending'; log it so a failed enqueue is not silent.
+      console.error(`Ingest enqueue failed for document_items ${item.id}:`, err);
+    });
   }
 
   return {
