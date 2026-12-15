@@ -1211,6 +1211,14 @@ docker compose -f docker-compose.prod.yml up -d app
 
 See `Prod_hetzner.md` for full operational runbook (logs, backup, restore, troubleshooting).
 
+**Network / firewall / VPN:** see `Prod_network.md` before touching anything
+network-related on the VPS. In short: host firewall is the `inet filter` input
+chain in `/etc/nftables.conf` (policy drop; no UFW, no iptables-persistent, no
+Hetzner Cloud Firewall). **Never** `nft -f /etc/nftables.conf` live (it wipes
+Docker's `ip raw` rules); change one chain with a `systemd-run` rollback timer.
+Containers have no internet access, only `as500-docker-br` → WireGuard. Editing
+`wg0.conf` restarts the VPN. Always publish container ports as `127.0.0.1:…`.
+
 **as500-docs shared key (required):** `DOCS_INGEST_KEY` must be set to the same
 value in `/var/www/AS500/.env` and `/var/www/as500-docs/.env`. Without it, as500-docs
 serves any user's documents to any caller on the Docker network. Rollout order

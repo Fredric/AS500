@@ -3,11 +3,12 @@
 ## Server Overview
 
 - **Provider**: Hetzner VPS
-- **OS**: Ubuntu (kernel 6.8.0-52-generic)
+- **OS**: Ubuntu (kernel 6.8.0-139-generic)
 - **Domain**: https://adv.entence.se
 - **Web server**: Caddy v2.8.4 (handles HTTPS + reverse proxy)
-- **App runtime**: Docker 29.3.1
+- **App runtime**: Docker 29.8.1
 - **Node.js**: v20 (inside Docker container)
+- **Network, firewall, VPN**: see **[Prod_network.md](Prod_network.md)** (open ports, nftables layers, WireGuard as static exit IP, safe change procedure, recovery)
 
 ---
 
@@ -18,14 +19,19 @@ Internet
     │ HTTPS (443)
     ▼
   Caddy                     ← /etc/caddy/Caddyfile
-    │ reverse proxy to [::1]:3001
+    │  adv.entence.se: /api, /mcp, OAuth → 127.0.0.1:3002, /world → :3006, rest → :3001
+    │  vpn.entence.se: wireguard-ui [::1]:5000, VPN clients only
     ▼
-  Docker: as500-app         ← Node.js server (port 3001)
+  Docker: as500-app         ← Node.js (3001 web/WS, 3002 API+MCP, 3006 world)
     │  - Serves React SPA (static files from client/dist)
     │  - Handles WebSocket connections (terminal protocol)
-    ▼
-  Docker: as500-postgres    ← PostgreSQL 16 (internal network only)
+    ├─► Docker: as500-postgres        ← PostgreSQL 16 (internal network only)
+    ├─► Docker: as500-docs-api/worker ← document RAG (http://as500-docs:8080)
+    └─► via WireGuard 172.30.0.5      ← Ollama + as500-agent on the GPU machine
 ```
+
+Containers have no internet access; the only way out is to the VPN. Details
+and the reasons in [Prod_network.md](Prod_network.md).
 
 Caddy automatically manages the TLS certificate for `adv.entence.se`.
 
@@ -48,17 +54,17 @@ The VPS has IPv6 internet but Docker containers only have IPv4 routing. `npm ins
 
 ## Caddy Configuration
 
-**File**: `/etc/caddy/Caddyfile`
+**File**: `/etc/caddy/Caddyfile`. Two sites:
 
-```
-{
-  email fredric.berling@gmail.com
-}
+- `adv.entence.se`: the app. Path-based routing to ports 3001/3002/3006;
+  the matched routes must stay above the catch-all. Full route table in
+  [Prod_network.md §6](Prod_network.md#6-caddy-routing-etccaddycaddyfile).
+- `vpn.entence.se`: wireguard-ui, **VPN clients only** (`remote_ip` matcher,
+  others get 403). Fallback when the VPN is down:
+  `ssh -L 5000:[::1]:5000 root@95.217.239.227` → `http://localhost:5000`.
 
-adv.entence.se {
-  reverse_proxy [::1]:3001
-}
-```
+Change it safely: back up, then `caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile`,
+then `systemctl reload caddy`.
 
 Caddy auto-renews the TLS cert via Let's Encrypt.
 
@@ -258,6 +264,12 @@ Both containers should show `healthy` / `running`. If `as500-app-1` is restartin
 
 **AI chat document search returns 404**
 - as500-docs is older than 0.2.0 (no `/v1` routes). Update it (step 1 above).
+
+**Can't reach the server / VPN down / locked out by the firewall**
+- See [Prod_network.md §8](Prod_network.md#8-recovery--access-paths): SSH over the
+  internet, SSH tunnel to wireguard-ui, or the Hetzner Cloud Console.
+- Never `nft -f /etc/nftables.conf` on a running server: it wipes Docker's
+  isolation rules. See [Prod_network.md §4.4 and §7](Prod_network.md#7-changing-the-firewall-safely).
 
 **Database connection refused**
 - Postgres health check must pass before app starts (`depends_on: condition: service_healthy`)
