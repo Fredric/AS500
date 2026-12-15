@@ -47,6 +47,7 @@ import { startWorldServer } from './world/index.js';
 // cover and enqueues a regen. Same process as everything else here — no new
 // infra, just a timer next to the other ones below.
 import { checkFoldersForCoverRefresh } from './app/things/folderCoverScheduler.js';
+import { docsApiConfigured, docsFetch } from './app/services/docsApi.js';
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT) : 3001;
 const MCP_PORT = process.env.MCP_PORT ? parseInt(process.env.MCP_PORT) : DEFAULT_MCP_PORT;
@@ -176,7 +177,6 @@ async function startServer() {
   // can offer core configs too.
   bootstrapWorld();
 
-  const DOCS_API_URL_INTERNAL = process.env.DOCS_API_URL?.replace(/\/$/, '') ?? '';
 
   // Create HTTP server for static file serving in production
   const httpServer = createServer(async (req, res) => {
@@ -191,7 +191,7 @@ async function startServer() {
     // Route: GET /docs-pages/:documentItemId/:pageNumber
     const pageMatch = url.match(/^\/docs-pages\/(\d+)\/(\d+)/);
     if (pageMatch && req.method === 'GET') {
-      if (!DOCS_API_URL_INTERNAL) {
+      if (!docsApiConfigured()) {
         res.writeHead(503, { 'Content-Type': 'text/plain' });
         res.end('DOCS_API_URL not configured');
         return;
@@ -202,9 +202,7 @@ async function startServer() {
         return;
       }
       try {
-        const proxyRes = await fetch(
-          `${DOCS_API_URL_INTERNAL}/pages/${pageMatch[1]}/${pageMatch[2]}?user_id=${userId}`,
-        );
+        const proxyRes = await docsFetch(`/pages/${pageMatch[1]}/${pageMatch[2]}?user_id=${userId}`);
         if (!proxyRes.ok) {
           res.writeHead(proxyRes.status);
           res.end();
@@ -223,7 +221,7 @@ async function startServer() {
     // Route: GET /docs-images/:imageId
     const imageMatch = url.match(/^\/docs-images\/(\d+)/);
     if (imageMatch && req.method === 'GET') {
-      if (!DOCS_API_URL_INTERNAL) {
+      if (!docsApiConfigured()) {
         res.writeHead(503, { 'Content-Type': 'text/plain' });
         res.end('DOCS_API_URL not configured');
         return;
@@ -234,9 +232,7 @@ async function startServer() {
         return;
       }
       try {
-        const proxyRes = await fetch(
-          `${DOCS_API_URL_INTERNAL}/image-file/${imageMatch[1]}?user_id=${userId}`,
-        );
+        const proxyRes = await docsFetch(`/image-file/${imageMatch[1]}?user_id=${userId}`);
         if (!proxyRes.ok) {
           res.writeHead(proxyRes.status);
           res.end();

@@ -18,6 +18,11 @@ const { Pool } = pkg;
 
 const FIXTURE_PDF = path.join(process.cwd(), 'tests', 'fixtures', 'simple.pdf');
 const DOCS_API = (process.env.DOCS_API_URL ?? 'http://localhost:8080').replace(/\/$/, '');
+// Service routes are versioned and need the shared key (when as500-docs sets one).
+const DOCS_V1 = `${DOCS_API}/v1`;
+const DOCS_KEY = process.env.DOCS_INGEST_KEY ?? '';
+const docsHeaders = (extra: Record<string, string> = {}): Record<string, string> =>
+  DOCS_KEY ? { ...extra, 'X-Docs-Ingest-Key': DOCS_KEY } : extra;
 const MCP_API = 'http://localhost:3002';
 const DB_URL = process.env.DATABASE_URL ?? 'postgresql://as500:as500@localhost:5433/as500';
 const SENTINEL = 'E2E_RAG_';
@@ -184,9 +189,9 @@ test.describe('Hierarchical RAG — Phase 1 — job queue', () => {
   });
 
   test('1.A POST /ingest enqueues job', async () => {
-    const res = await fetch(`${DOCS_API}/ingest`, {
+    const res = await fetch(`${DOCS_V1}/ingest`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: docsHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ document_item_id: seededItemId, user_id: userId }),
     });
     const body = (await res.json()) as { job_id: string; document_item_id: number; detail?: string };
@@ -238,9 +243,9 @@ test.describe('Hierarchical RAG — Phase 2 — docling ingest', () => {
     phase2ItemId = await seedDocumentItem(userId, FIXTURE_PDF);
 
     // Enqueue via POST /ingest
-    const res = await fetch(`${DOCS_API}/ingest`, {
+    const res = await fetch(`${DOCS_V1}/ingest`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: docsHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ document_item_id: phase2ItemId, user_id: userId }),
     });
     if (!res.ok) {
@@ -291,9 +296,9 @@ test.describe('Hierarchical RAG — Phase 2 — docling ingest', () => {
     // Reset status and re-enqueue the same file (hash unchanged → fast skip path)
     await pool.query(`UPDATE document_items SET ingest_status = 'pending' WHERE id = $1`, [phase2ItemId]);
 
-    const res = await fetch(`${DOCS_API}/ingest`, {
+    const res = await fetch(`${DOCS_V1}/ingest`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: docsHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ document_item_id: phase2ItemId, user_id: userId }),
     });
     expect(res.ok).toBe(true);
@@ -328,9 +333,9 @@ test.describe('Hierarchical RAG — Phase 2 — docling ingest', () => {
       [badItemId],
     );
 
-    const res = await fetch(`${DOCS_API}/ingest`, {
+    const res = await fetch(`${DOCS_V1}/ingest`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: docsHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ document_item_id: badItemId, user_id: userId }),
     });
     expect(res.ok).toBe(true);
@@ -394,9 +399,9 @@ test.describe('Hierarchical RAG — Phase 3 — e2e upload', () => {
     phase3ItemId = insert.rows[0].id as number;
 
     // Enqueue via as500-docs HTTP API (same path as saveUploadedFile → enqueueIngest)
-    const res = await fetch(`${DOCS_API}/ingest`, {
+    const res = await fetch(`${DOCS_V1}/ingest`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: docsHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ document_item_id: phase3ItemId, user_id: userId }),
     });
     if (!res.ok) {
@@ -448,9 +453,9 @@ test.describe('Hierarchical RAG — Phase 4 — search', () => {
 
   test('4.A search returns chunk from ingested fixture', async () => {
     // Use a term that should appear in the fixture PDF (Hetzner invoice content)
-    const res = await fetch(`${DOCS_API}/search/documents`, {
+    const res = await fetch(`${DOCS_V1}/search/documents`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: docsHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ query: 'invoice', user_id: userId, top_k: 5 }),
     });
     expect(res.ok, `POST /search/documents failed: ${res.status}`).toBe(true);
@@ -467,9 +472,9 @@ test.describe('Hierarchical RAG — Phase 4 — search', () => {
 
   test('4.B search scoped to user_id excludes other users chunks', async () => {
     // user_id = 999999 does not exist — should return zero results
-    const res = await fetch(`${DOCS_API}/search/documents`, {
+    const res = await fetch(`${DOCS_V1}/search/documents`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: docsHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ query: 'invoice', user_id: 999999, top_k: 5 }),
     });
     expect(res.ok).toBe(true);
@@ -478,7 +483,7 @@ test.describe('Hierarchical RAG — Phase 4 — search', () => {
   });
 
   test('4.C find_nodes returns the sentinel folder after ingest', async () => {
-    const res = await fetch(`${DOCS_API}/search/nodes?query=invoice&user_id=${userId}&top_k=5`);
+    const res = await fetch(`${DOCS_V1}/search/nodes?query=invoice&user_id=${userId}&top_k=5`, { headers: docsHeaders() });
     expect(res.ok).toBe(true);
     const body = (await res.json()) as { total: number; nodes: { folder_id: number; name: string; score: number }[] };
     // Phase 7: folder embedding is populated after ingest — sentinel folder should appear
@@ -556,7 +561,9 @@ test.describe('Hierarchical RAG — Phase 5 — MCP', () => {
     const parsed = result.structuredContent ?? JSON.parse(result.content[0].text.slice(result.content[0].text.indexOf('{')));
     expect(parsed.total).toBeGreaterThanOrEqual(1);
     expect(parsed.results[0].document_title).toBeTruthy();
-    expect(parsed.results[0].text.length).toBeGreaterThan(0);
+    // Chunk text travels in `chunks` (compact context blocks); `results` carries
+    // citation metadata only. Full text: knowledge_get_chunk.
+    expect(parsed.chunks[0].length).toBeGreaterThan(0);
   });
 
   test('5.C knowledge_get_document shows ready status', async () => {

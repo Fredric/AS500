@@ -1210,3 +1210,10 @@ docker compose -f docker-compose.prod.yml up -d app
 ```
 
 See `Prod_hetzner.md` for full operational runbook (logs, backup, restore, troubleshooting).
+
+**as500-docs shared key (required):** `DOCS_INGEST_KEY` must be set to the same
+value in `/var/www/AS500/.env` and `/var/www/as500-docs/.env`. Without it, as500-docs
+serves any user's documents to any caller on the Docker network. Rollout order
+matters: deploy as500-docs ≥ 0.2.0 with the key empty, then deploy AS500 with the
+key, then enable it in as500-docs. Otherwise document search returns 401. Steps,
+verification and rollback: `Prod_hetzner.md` → "as500-docs (document RAG) — shared key".

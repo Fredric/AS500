@@ -11,7 +11,8 @@
 
 import { createReadStream, promises as fs } from 'fs';
 import { extname, join, normalize, resolve, sep } from 'path';
-import { DOCS_API_URL, DOCS_STORAGE_ROOT, UPLOAD_ROOT } from './config.js';
+import { DOCS_API_URL, DOCS_INGEST_KEY, DOCS_STORAGE_ROOT, UPLOAD_ROOT } from './config.js';
+import { DOCS_API_PREFIX } from '../app/services/docsApi.types.js';
 import { monitorPool as pool, tableExists } from './db.js';
 import type {
   ChunkRow,
@@ -605,9 +606,11 @@ export async function searchDocuments(
   if (!query.trim()) return { ...base, error: 'empty query' };
 
   try {
-    const res = await fetch(`${DOCS_API_URL}/search/documents`, {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (DOCS_INGEST_KEY) headers['X-Docs-Ingest-Key'] = DOCS_INGEST_KEY;
+    const res = await fetch(`${DOCS_API_URL}${DOCS_API_PREFIX}/search/documents`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ query, user_id: userId, top_k: topK }),
       signal: AbortSignal.timeout(120_000),
     });

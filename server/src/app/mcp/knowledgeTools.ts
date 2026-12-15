@@ -16,37 +16,20 @@ import { db } from '../../core/db/index.js';
 import { documentFolders, documentItems } from '../db/schema.js';
 import { registerMcpTools } from '../../core/mcp/toolRegistry.js';
 import { PERMISSIONS } from '../../core/services/access.js';
+import { docsGet, docsPost } from '../services/docsApi.js';
+import type {
+  DocumentPageResponse,
+  DocumentSearchRequest,
+  DocumentSearchResponse,
+  FindNodesResponse,
+} from '../services/docsApi.types.js';
 
-const DOCS_API_URL = (process.env.DOCS_API_URL ?? '').replace(/\/$/, '');
-
-async function docsPost(path: string, body: unknown): Promise<unknown> {
-  if (!DOCS_API_URL) {
-    throw new Error('DOCS_API_URL is not configured — document search unavailable.');
-  }
-  const res = await fetch(`${DOCS_API_URL}${path}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`as500-docs ${path} returned ${res.status}: ${text}`);
-  }
-  return res.json();
-}
-
-async function docsGet(path: string): Promise<unknown> {
-  if (!DOCS_API_URL) {
-    throw new Error('DOCS_API_URL is not configured — document search unavailable.');
-  }
-  const res = await fetch(`${DOCS_API_URL}${path}`, { signal: AbortSignal.timeout(15_000) });
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`as500-docs ${path} returned ${res.status}: ${text}`);
-  }
-  return res.json();
-}
+// Optional floor on reranker relevance (0..1). Unset (recommended) = return
+// everything and let the agent judge. Correct answers from bilingual or form-like
+// documents have scored as low as 0.02, so measure with `as500-docs eval` first.
+const DOCS_MIN_RELEVANCE = process.env.DOCS_MIN_RELEVANCE
+  ? Number(process.env.DOCS_MIN_RELEVANCE)
+  : undefined;
 
 registerMcpTools({
   id: 'knowledge',
@@ -64,8 +47,11 @@ registerMcpTools({
       description:
         'Hybrid vector + keyword search across the user\'s ingested document chunks. ' +
         'Returns ranked chunks with source document title, folder path, page number, text, ' +
+        'a relevance score (0..1; above ~0.5 is a strong match, but correct results from ' +
+        'non-English, tabular or form-like documents can score very low, so do not discard ' +
+        'a result on relevance alone), ' +
         'and any extracted reference images on those pages (url field is /docs-images/{id}). ' +
-        'Optionally scope to a single folder with folder_id.',
+        'Optionally scope to a folder and all its subfolders with folder_id.',
       params: [
         {
           name: 'userId',
@@ -84,7 +70,7 @@ registerMcpTools({
           name: 'folder_id',
           type: 'number',
           required: false,
-          description: 'Restrict search to chunks from this folder (and its children). Omit to search all.',
+          description: 'Restrict search to this folder and all of its subfolders. Omit to search all.',
         },
         {
           name: 'top_k',
@@ -94,25 +80,14 @@ registerMcpTools({
         },
       ],
       handler: async ({ userId, query, folder_id, top_k }) => {
-        const data = await docsPost('/search/documents', {
-          query,
-          user_id: userId,
-          folder_id: folder_id ?? null,
-          top_k: top_k ?? 10,
-        }) as {
-          total: number;
-          answer_context_blocks: string[];
-          results: Array<{
-            chunk_id: number;
-            document_item_id: number;
-            document_title: string;
-            page_number: number | null;
-            page_end: number | null;
-            section_title: string | null;
-            node_path: string;
-            images: Array<{ image_id: number; page_number: number | null; caption: string | null }>;
-          }>;
+        const request: DocumentSearchRequest = {
+          query: query as string,
+          user_id: userId as number,
+          folder_id: (folder_id as number | undefined) ?? null,
+          top_k: (top_k as number | undefined) ?? 10,
+          min_relevance: DOCS_MIN_RELEVANCE ?? null,
         };
+        const data = await docsPost<DocumentSearchResponse>('/search/documents', request);
 
         const results = (data.results ?? []).map((row) => ({
           chunk_id: row.chunk_id,
@@ -122,6 +97,7 @@ registerMcpTools({
           page_end: row.page_end,
           section_title: row.section_title,
           node_path: row.node_path,
+          relevance: row.relevance ?? null,
           images: (row.images ?? []).map((img) => ({
             image_id: img.image_id,
             page_number: img.page_number,
@@ -132,6 +108,7 @@ registerMcpTools({
 
         return {
           total: data.total,
+          searched_for: data.search_query,
           chunks: data.answer_context_blocks,
           results,
         };
@@ -167,7 +144,9 @@ registerMcpTools({
       ],
       handler: async ({ userId, query, top_k }) => {
         const k = (top_k as number | undefined) ?? 10;
-        return docsGet(`/search/nodes?query=${encodeURIComponent(query as string)}&user_id=${userId}&top_k=${k}`);
+        return docsGet<FindNodesResponse>(
+          `/search/nodes?query=${encodeURIComponent(query as string)}&user_id=${userId}&top_k=${k}`,
+        );
       },
     },
 
@@ -277,15 +256,9 @@ registerMcpTools({
         },
       ],
       handler: async ({ userId, document_item_id, page_number }) => {
-        const page = await docsGet(
+        const page = await docsGet<DocumentPageResponse>(
           `/pages/${document_item_id as number}/${page_number as number}?user_id=${userId as number}`,
-        ) as {
-          document_title: string;
-          page_number: number;
-          markdown: string | null;
-          raw_text: string | null;
-          images: Array<{ image_id: string; caption: string | null }>;
-        };
+        );
 
         return {
           document_item_id,

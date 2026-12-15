@@ -47,9 +47,12 @@ services:
       AI_AGENT_BASE_URL: ${AI_AGENT_BASE_URL}
       AI_AGENT_API_KEY: ${AI_AGENT_API_KEY}
       AI_AGENT_MODEL: ${AI_AGENT_MODEL:-as500-agent}
-      # as500-docs RAG service (started separately from the as500-docs repo)
+      # as500-docs retrieval service (started separately from the as500-docs repo)
       DOCS_API_URL: ${DOCS_API_URL}
-      DOCS_MIN_SCORE: ${DOCS_MIN_SCORE:-0.25}
+      # Must equal DOCS_INGEST_KEY in as500-docs; sent on every call to it.
+      DOCS_INGEST_KEY: ${DOCS_INGEST_KEY}
+      # Optional: drop knowledge_search results below this reranker relevance (0..1).
+      DOCS_MIN_RELEVANCE: ${DOCS_MIN_RELEVANCE:-}
     restart: unless-stopped
 
 volumes:

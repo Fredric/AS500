@@ -5,9 +5,14 @@ import { fileURLToPath } from 'url';
 import { randomUUID } from 'crypto';
 import { db } from '../../core/db/index.js';
 import { documentFolders, documentItems } from '../db/schema.js';
+import { docsApiConfigured, docsPost } from './docsApi.js';
+import type {
+  DocumentIngestRequest,
+  DocumentIngestResponse,
+  FolderRefreshRequest,
+  FolderRefreshResponse,
+} from './docsApi.types.js';
 
-const DOCS_API_URL = (process.env.DOCS_API_URL ?? '').replace(/\/$/, '');
-const DOCS_INGEST_KEY = process.env.DOCS_INGEST_KEY ?? '';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -571,22 +576,9 @@ export async function saveUploadedFile(params: {
  * No-op when DOCS_API_URL is not configured.
  */
 async function refreshFolderEmbedding(folderId: number, userId: number): Promise<void> {
-  if (!DOCS_API_URL) return;
-
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (DOCS_INGEST_KEY) headers['X-Docs-Ingest-Key'] = DOCS_INGEST_KEY;
-
-  const res = await fetch(`${DOCS_API_URL}/folders/refresh-embedding`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ folder_id: folderId, user_id: userId }),
-    signal: AbortSignal.timeout(15_000),
-  });
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`as500-docs /folders/refresh-embedding returned ${res.status}: ${text}`);
-  }
+  if (!docsApiConfigured()) return;
+  const body: FolderRefreshRequest = { folder_id: folderId, user_id: userId };
+  await docsPost<FolderRefreshResponse>('/folders/refresh-embedding', body, 15_000);
 }
 
 /**
@@ -598,22 +590,13 @@ export async function enqueueIngest(params: {
   documentItemId: number;
   userId: number;
 }): Promise<void> {
-  if (!DOCS_API_URL) return;
+  if (!docsApiConfigured()) return;
 
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (DOCS_INGEST_KEY) headers['X-Docs-Ingest-Key'] = DOCS_INGEST_KEY;
-
-  const res = await fetch(`${DOCS_API_URL}/ingest`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ document_item_id: params.documentItemId, user_id: params.userId }),
-    signal: AbortSignal.timeout(10_000),
-  });
-
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`as500-docs /ingest returned ${res.status}: ${text}`);
-  }
+  const body: DocumentIngestRequest = {
+    document_item_id: params.documentItemId,
+    user_id: params.userId,
+  };
+  await docsPost<DocumentIngestResponse>('/ingest', body, 10_000);
 
   await db
     .update(documentItems)
