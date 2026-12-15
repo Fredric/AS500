@@ -15,7 +15,13 @@ import { db } from '../../core/db/index.js';
 import { myThings, thingJobs, jobRunners } from '../db/schema.js';
 import { currentQwenParams, QWEN_PROCESSOR } from './qwenDefaults.js';
 import { currentDescribeParams, DESCRIBE_PROCESSOR } from './describeDefaults.js';
-import { applyDescribeResult, setThingProcessedImage, setThingStatus } from '../services/thingService.js';
+import { currentMeshParams, MESH_PROCESSOR } from './meshDefaults.js';
+import {
+  applyDescribeResult,
+  setThingMesh,
+  setThingProcessedImage,
+  setThingStatus,
+} from '../services/thingService.js';
 import { emitThingsChanged } from './events.js';
 
 /**
@@ -106,6 +112,34 @@ export async function enqueueDescribeJob(params: {
   return jobId;
 }
 
+/**
+ * Queue GLB generation from a Thing's generated sprite. Enqueued by
+ * `completeJob` once processed.png exists — the mesh job's input is that
+ * sprite, so it cannot be queued any earlier. Like the description job it
+ * never drives the Thing's visible status.
+ */
+export async function enqueueMeshJob(params: {
+  thingId: number;
+  userId: number;
+  seed?: number;
+}): Promise<string> {
+  const mesh = currentMeshParams();
+  const seed = params.seed ?? Math.floor(Math.random() * 2 ** 31);
+  const jobId = randomUUID();
+
+  await db.insert(thingJobs).values({
+    id: jobId,
+    thing_id: params.thingId,
+    user_id: params.userId,
+    processor: MESH_PROCESSOR,
+    params: { ...mesh, seed },
+  });
+
+  // The phone's 3D page shows the queued job; the Thing's own status is untouched.
+  emitThingsChanged(params.userId);
+  return jobId;
+}
+
 // ============================================
 // Runner registry
 // ============================================
@@ -165,7 +199,7 @@ export async function lastSeenFor(processor: string): Promise<Date | null> {
  * the worker's own polling drives the sweep — no separate timer.
  */
 async function retireExhaustedJobs(): Promise<void> {
-  const rows = await db.execute<{ thing_id: number; processor: string }>(sql`
+  const rows = await db.execute<{ thing_id: number; user_id: number; processor: string }>(sql`
     UPDATE thing_jobs
     SET state = 'failed',
         finished_at = now(),
@@ -173,10 +207,11 @@ async function retireExhaustedJobs(): Promise<void> {
     WHERE state = 'processing'
       AND lease_expires_at < now()
       AND attempts >= max_attempts
-    RETURNING thing_id, processor
+    RETURNING thing_id, user_id, processor
   `);
 
   for (const row of rows.rows) {
+    if (row.processor === MESH_PROCESSOR) emitThingsChanged(row.user_id);
     // Describe jobs never drive the Thing's visible status — a Thing with a
     // ready sprite must not flip to `failed` because a description rerun
     // exhausted its attempts.
@@ -252,6 +287,8 @@ export async function claimJob(params: {
       progress: 0,
       blockedReason: null,
     });
+  } else if (row.processor === MESH_PROCESSOR) {
+    emitThingsChanged(row.user_id);
   }
 
   return {
@@ -324,6 +361,10 @@ export async function heartbeatJob(params: {
       stage: params.stage ?? null,
       progress: params.progress ?? null,
     });
+  } else if (job.processor === MESH_PROCESSOR) {
+    // Mesh progress lives on the job row (read back as `meshJob`), not on
+    // the Thing — so only the change notification is needed here.
+    emitThingsChanged(job.user_id);
   }
 
   return { leaseExpiresAt: new Date(rows.rows[0].lease_expires_at).toISOString() };
@@ -360,6 +401,47 @@ export async function completeJob(params: {
     })
     .where(eq(thingJobs.id, params.jobId));
 
+  // Third step: the sprite now exists on disk, so TRELLIS.2 can lift it to 3D.
+  await enqueueMeshJob({ thingId: job.thing_id, userId: job.user_id });
+
+  return { thingId: job.thing_id };
+}
+
+/**
+ * Complete a mesh job: write model.glb next to processed.png. Never touches
+ * status/stage/progress — a Thing whose sprite is `ready` stays ready whether
+ * or not a mesh exists.
+ */
+export async function completeMeshJob(params: {
+  jobId: string;
+  runnerId: string;
+  buffer: Buffer;
+  result: Record<string, unknown>;
+}): Promise<{ thingId: number }> {
+  const job = await requireLease(params.jobId, params.runnerId);
+
+  const { faces, vertices, textureSize, meshMs } = params.result;
+  await setThingMesh({
+    thingId: job.thing_id,
+    userId: job.user_id,
+    buffer: params.buffer,
+    info: { faces, vertices, textureSize, meshMs, jobId: params.jobId },
+  });
+
+  await db
+    .update(thingJobs)
+    .set({
+      state: 'completed',
+      stage: null,
+      progress: 100,
+      error: null,
+      traceback: null,
+      result: params.result,
+      finished_at: new Date(),
+    })
+    .where(eq(thingJobs.id, params.jobId));
+
+  emitThingsChanged(job.user_id);
   return { thingId: job.thing_id };
 }
 
@@ -457,6 +539,8 @@ export async function failJob(params: {
       });
     }
   }
+
+  if (job.processor === MESH_PROCESSOR) emitThingsChanged(job.user_id);
 
   return { willRetry };
 }

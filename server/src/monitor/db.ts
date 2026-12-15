@@ -431,7 +431,9 @@ export async function readThingQueue(jobLimit = 30): Promise<ThingsQueueSnapshot
 
     const jobs: ThingJobRow[] = jobsRes.rows.map((r) => {
       const extra = r.result && typeof r.result === 'object' ? r.result : null;
-      const generateMs = asNumber(extra?.generateMs);
+      // GPU time under each processor's own key: sprite / describe / mesh.
+      const generateMs =
+        asNumber(extra?.generateMs) ?? asNumber(extra?.describeMs) ?? asNumber(extra?.meshMs);
       const jobMs = asNumber(extra?.jobMs);
       const stalled =
         r.state === 'processing' &&

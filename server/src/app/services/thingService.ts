@@ -11,6 +11,7 @@ import { db } from '../../core/db/index.js';
 import { myThings, thingFolders } from '../db/schema.js';
 import { regenerateFolderCover } from './folderCoverService.js';
 import { emitThingsChanged } from '../things/events.js';
+import { MESH_PROCESSOR } from '../things/meshDefaults.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -52,6 +53,11 @@ function sourcePathFor(userId: number, thingId: number, extension: string): stri
 
 export function processedPathFor(userId: number, thingId: number): string {
   return join(thingDirectory(userId, thingId), 'processed.png');
+}
+
+/** TRELLIS.2 output, written next to the processed.png it was generated from. */
+export function meshPathFor(userId: number, thingId: number): string {
+  return join(thingDirectory(userId, thingId), 'model.glb');
 }
 
 function detectImage(filename: string): { extension: string; mimeType: string } {
@@ -120,6 +126,63 @@ export interface ThingListEntry {
    *  image cache on it (once the Thing is `ready`), because regenerating a
    *  sprite rewrites the same file and leaves `hasProcessed` unchanged. */
   updatedAt?: string | null;
+  /** `kind: 'thing'` only — a TRELLIS.2 GLB exists (`GET /api/things/:id/mesh`). */
+  hasMesh?: boolean;
+  /** `kind: 'thing'` only — the job that wrote the current model.glb. A
+   *  re-mesh rewrites the same file, so the phone keys its cache on this. */
+  meshVersion?: string | null;
+  /** `kind: 'thing'` only — the latest TRELLIS.2 job, so the phone can show
+   *  queue/progress/failure on its 3D page. null when none was ever queued. */
+  meshJob?: MeshJobView | null;
+}
+
+export interface MeshJobView {
+  state: string;
+  stage: string | null;
+  progress: number | null;
+  error: string | null;
+}
+
+/** Latest mesh job per Thing, one query for a whole folder listing. */
+async function latestMeshJobs(thingIds: number[]): Promise<Map<number, MeshJobView>> {
+  const out = new Map<number, MeshJobView>();
+  if (thingIds.length === 0) return out;
+  const rows = await db.execute<{
+    thing_id: number;
+    state: string;
+    stage: string | null;
+    progress: number | null;
+    error: string | null;
+  }>(sql`
+    SELECT DISTINCT ON (thing_id) thing_id, state, stage, progress, error
+    FROM thing_jobs
+    WHERE processor = ${MESH_PROCESSOR}
+      AND thing_id IN (${sql.join(thingIds.map((id) => sql`${id}`), sql`, `)})
+    ORDER BY thing_id, created_at DESC
+  `);
+  for (const r of rows.rows) {
+    out.set(Number(r.thing_id), {
+      state: r.state,
+      stage: r.stage,
+      progress: r.progress,
+      // First line only: a worker traceback is for the monitor, not the phone.
+      error: r.error ? r.error.split('\n')[0].slice(0, 200) : null,
+    });
+  }
+  return out;
+}
+
+async function withMeshJob<T extends { id: number | null }>(entry: T): Promise<T & { meshJob: MeshJobView | null }> {
+  const jobs = entry.id === null ? new Map<number, MeshJobView>() : await latestMeshJobs([entry.id]);
+  return { ...entry, meshJob: entry.id === null ? null : jobs.get(entry.id) ?? null };
+}
+
+function extractMeshVersion(metadata: unknown): string | null {
+  if (!metadata || typeof metadata !== 'object') return null;
+  const mesh = (metadata as Record<string, unknown>).mesh;
+  if (!mesh || typeof mesh !== 'object' || Array.isArray(mesh)) return null;
+  const jobId = (mesh as Record<string, unknown>).jobId;
+  return typeof jobId === 'string' && jobId !== '' ? jobId : 'v1';
 }
 
 function formatTimestamp(value: Date | string): string {
@@ -154,6 +217,8 @@ function shapeThingEntry(r: typeof myThings.$inferSelect): Omit<ThingListEntry, 
     hasCover: false,
     coverVersion: null,
     updatedAt: r.updated_at.toISOString(),
+    hasMesh: extractMeshVersion(r.metadata) !== null,
+    meshVersion: extractMeshVersion(r.metadata),
   };
 }
 
@@ -297,8 +362,9 @@ export async function listThingFolderContents(params: {
     .where(thingCondition)
     .orderBy(desc(myThings.created_at));
 
+  const meshJobs = await latestMeshJobs(thingRows.map((thing) => thing.id));
   for (const thing of thingRows) {
-    entries.push({ ...shapeThingEntry(thing), kind: 'thing' });
+    entries.push({ ...shapeThingEntry(thing), kind: 'thing', meshJob: meshJobs.get(thing.id) ?? null });
   }
 
   return entries;
@@ -326,7 +392,7 @@ export async function readThingEntry(params: {
     .where(and(eq(myThings.id, params.id), eq(myThings.user_id, params.userId)));
   if (!thing) throw new Error('Thing not found');
 
-  return { ...shapeThingEntry(thing), kind: 'thing' };
+  return withMeshJob({ ...shapeThingEntry(thing), kind: 'thing' });
 }
 
 function validateFolderName(name: string): string {
@@ -431,7 +497,7 @@ export async function updateThingEntry(params: {
   }
 
   emitThingsChanged(params.userId);
-  return { ...shapeThingEntry(row), kind: 'thing' };
+  return withMeshJob({ ...shapeThingEntry(row), kind: 'thing' });
 }
 
 async function thingFolderSubtreeIds(userId: number, folderId: number): Promise<number[]> {
@@ -695,6 +761,47 @@ export async function setThingProcessedImage(params: {
       stage: null,
       progress: 100,
       blocked_reason: null,
+      updated_at: new Date(),
+    })
+    .where(eq(myThings.id, params.thingId));
+
+  emitThingsChanged(params.userId);
+}
+
+/**
+ * Write the GLB from the mesh job next to processed.png and note it in
+ * `metadata.mesh`. There is no dedicated column: the path is deterministic
+ * (`meshPathFor`), and like the description job this never touches
+ * status/stage/progress — those belong to the sprite job's lifecycle.
+ */
+export async function setThingMesh(params: {
+  thingId: number;
+  userId: number;
+  buffer: Buffer;
+  info: Record<string, unknown>;
+}): Promise<void> {
+  const absolutePath = meshPathFor(params.userId, params.thingId);
+  await mkdir(dirname(absolutePath), { recursive: true });
+  await writeFile(absolutePath, params.buffer);
+
+  const [current] = await db
+    .select({ metadata: myThings.metadata })
+    .from(myThings)
+    .where(eq(myThings.id, params.thingId));
+  if (!current) return;
+
+  const existing =
+    current.metadata && typeof current.metadata === 'object' && !Array.isArray(current.metadata)
+      ? (current.metadata as Record<string, unknown>)
+      : {};
+
+  await db
+    .update(myThings)
+    .set({
+      metadata: {
+        ...existing,
+        mesh: { file: 'model.glb', bytes: params.buffer.length, ...params.info },
+      },
       updated_at: new Date(),
     })
     .where(eq(myThings.id, params.thingId));

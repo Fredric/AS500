@@ -17,14 +17,21 @@ import { PERMISSIONS } from '../../../core/services/access.js';
 import { apiCallRateLimiter } from '../../../core/utils/rateLimiter.js';
 import { writeAuditRow } from '../../../core/mcp/audit.js';
 import type { McpCallUser } from '../../../core/mcp/contextSynth.js';
-import { createThingFromUpload, getThingRow, listActiveThings } from '../../services/thingService.js';
+import {
+  createThingFromUpload,
+  getThingRow,
+  listActiveThings,
+  meshPathFor,
+} from '../../services/thingService.js';
 import { getFolderCoverRow } from '../../services/folderCoverService.js';
 import {
   LeaseError,
   claimJob,
   completeDescribeJob,
   completeJob,
+  completeMeshJob,
   enqueueDescribeJob,
+  enqueueMeshJob,
   enqueueQwenJob,
   failJob,
   getJobById,
@@ -32,11 +39,19 @@ import {
   heartbeatJob,
   touchRunner,
 } from '../jobQueue.js';
+import { MESH_PROCESSOR } from '../meshDefaults.js';
 import { authorize, deny, parseId, routeParam } from './apiHelpers.js';
 
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024 },
+});
+
+// A textured GLB is much larger than a sprite PNG; the worker is the only
+// caller of /complete-mesh, so a generous ceiling here is not a phone-upload risk.
+const meshUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 200 * 1024 * 1024 },
 });
 
 const MAX_WAIT_SECONDS = 30;
@@ -177,20 +192,26 @@ export function buildThingsRouter(bearerAuth: RequestHandler): Router {
       }
 
       const thing = await getThingRow({ id: job.thing_id, userId: job.user_id });
-      if (!thing?.source_path) {
-        deny(res, 404, 'not_found', 'Thing has no source image');
+
+      // The mesh job lifts the generated sprite, not the photo, to 3D.
+      const useProcessed = job.processor === MESH_PROCESSOR;
+      const inputPath = useProcessed ? thing?.processed_path : thing?.source_path;
+      const inputMime = useProcessed ? thing?.processed_mime : thing?.source_mime;
+      const label = useProcessed ? 'processed' : 'source';
+      if (!inputPath) {
+        deny(res, 404, 'not_found', `Thing has no ${label} image`);
         return;
       }
 
-      const info = await stat(thing.source_path).catch(() => null);
+      const info = await stat(inputPath).catch(() => null);
       if (!info) {
-        deny(res, 404, 'not_found', 'Source image missing on disk');
+        deny(res, 404, 'not_found', `${label} image missing on disk`);
         return;
       }
 
-      res.setHeader('Content-Type', thing.source_mime ?? 'application/octet-stream');
+      res.setHeader('Content-Type', inputMime ?? 'application/octet-stream');
       res.setHeader('Content-Length', String(info.size));
-      createReadStream(thing.source_path).pipe(res);
+      createReadStream(inputPath).pipe(res);
     } catch (error) {
       if (error instanceof LeaseError) {
         deny(res, 409, 'lease_lost', error.message);
@@ -301,6 +322,64 @@ export function buildThingsRouter(bearerAuth: RequestHandler): Router {
           source: 'api',
           ip_address: req.ip ?? null,
         });
+      } catch (error) {
+        if (error instanceof LeaseError) {
+          deny(res, 409, 'lease_lost', error.message);
+          return;
+        }
+        deny(res, 500, 'internal', error instanceof Error ? error.message : 'Complete failed');
+      }
+    },
+  );
+
+  // Multipart like /complete, but the file is a GLB written as model.glb next
+  // to processed.png, and the Thing's status is left alone.
+  router.post(
+    '/jobs/:jobId/complete-mesh',
+    bearerAuth,
+    (req: Request, res: Response, next: () => void) => {
+      meshUpload.single('file')(req, res, (err: unknown) => {
+        if (err) {
+          const message = err instanceof Error ? err.message : 'Upload failed';
+          deny(res, 400, 'upload_failed', message);
+          return;
+        }
+        next();
+      });
+    },
+    async (req: Request, res: Response) => {
+      try {
+        const user = await authorize(req, res, PERMISSIONS.THING_JOB_RUN);
+        if (!user) return;
+
+        const runnerId = String(req.body?.runnerId ?? '');
+        if (!runnerId) {
+          deny(res, 400, 'validation_failed', 'runnerId is required');
+          return;
+        }
+        if (!req.file) {
+          deny(res, 400, 'validation_failed', 'No GLB uploaded');
+          return;
+        }
+
+        let parsed: Record<string, unknown> = {};
+        if (typeof req.body?.result === 'string' && req.body.result.trim() !== '') {
+          try {
+            parsed = JSON.parse(req.body.result) as Record<string, unknown>;
+          } catch {
+            deny(res, 400, 'validation_failed', 'result must be valid JSON');
+            return;
+          }
+        }
+
+        const { thingId } = await completeMeshJob({
+          jobId: routeParam(req.params.jobId),
+          runnerId,
+          buffer: req.file.buffer,
+          result: parsed,
+        });
+
+        res.json({ ok: true, thingId });
       } catch (error) {
         if (error instanceof LeaseError) {
           deny(res, 409, 'lease_lost', error.message);
@@ -584,6 +663,40 @@ export function buildThingsRouter(bearerAuth: RequestHandler): Router {
     }
   });
 
+  // The TRELLIS.2 GLB, written next to processed.png by the mesh job.
+  router.get('/:id/mesh', bearerAuth, async (req: Request, res: Response) => {
+    try {
+      const user = await authorize(req, res, PERMISSIONS.THINGS_READ);
+      if (!user) return;
+
+      const id = parseId(req.params.id);
+      if (id === null) {
+        deny(res, 400, 'validation_failed', 'Invalid id');
+        return;
+      }
+
+      const thing = await getThingRow({ id, userId: user.userId });
+      if (!thing) {
+        deny(res, 404, 'not_found', 'Thing not found');
+        return;
+      }
+
+      const path = meshPathFor(thing.user_id, thing.id);
+      const info = await stat(path).catch(() => null);
+      if (!info) {
+        deny(res, 404, 'not_found', 'No 3D model yet');
+        return;
+      }
+
+      res.setHeader('Content-Type', 'model/gltf-binary');
+      res.setHeader('Content-Length', String(info.size));
+      res.setHeader('Cache-Control', 'private, max-age=60');
+      createReadStream(path).pipe(res);
+    } catch (error) {
+      deny(res, 500, 'internal', error instanceof Error ? error.message : 'Mesh fetch failed');
+    }
+  });
+
   router.post('/:id/regenerate', bearerAuth, rateLimit, async (req: Request, res: Response) => {
     try {
       const user = await authorize(req, res, PERMISSIONS.THINGS_WRITE);
@@ -646,6 +759,37 @@ export function buildThingsRouter(bearerAuth: RequestHandler): Router {
       res.status(202).json({ ok: true, thingId: id, jobId });
     } catch (error) {
       deny(res, 500, 'internal', error instanceof Error ? error.message : 'Describe failed');
+    }
+  });
+
+  // Reruns just the GLB step from the existing sprite — e.g. after a mesh job
+  // exhausted its attempts, or once a better 3D model is in place.
+  router.post('/:id/mesh', bearerAuth, rateLimit, async (req: Request, res: Response) => {
+    try {
+      const user = await authorize(req, res, PERMISSIONS.THINGS_WRITE);
+      if (!user) return;
+
+      const id = parseId(req.params.id);
+      if (id === null) {
+        deny(res, 400, 'validation_failed', 'Invalid id');
+        return;
+      }
+
+      const thing = await getThingRow({ id, userId: user.userId });
+      if (!thing) {
+        deny(res, 404, 'not_found', 'Thing not found');
+        return;
+      }
+      if (!thing.processed_path) {
+        deny(res, 400, 'validation_failed', 'Thing has no generated sprite to mesh');
+        return;
+      }
+
+      const jobId = await enqueueMeshJob({ thingId: id, userId: user.userId });
+
+      res.status(202).json({ ok: true, thingId: id, jobId });
+    } catch (error) {
+      deny(res, 500, 'internal', error instanceof Error ? error.message : 'Mesh failed');
     }
   });
 
