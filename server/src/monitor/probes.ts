@@ -401,7 +401,9 @@ export async function probeAll(ctx: ProbeContext): Promise<{
             const d = res.data!;
             status.health = d.status === 'ok' ? 'up' : 'degraded';
             status.detail = `self-report: ${d.status}`;
-            const tone = (v: string): Fact['tone'] => (v === 'ok' ? 'ok' : 'bad');
+            // 'disabled …' is a deliberate setting (e.g. vlm_server with USE_VLM=false), not a fault.
+            const tone = (v: string): Fact['tone'] =>
+              v === 'ok' ? 'ok' : v.startsWith('disabled') ? 'muted' : 'bad';
             status.facts = [
               { label: 'version', value: d.version },
               { label: 'db', value: d.database, tone: tone(d.database) },
