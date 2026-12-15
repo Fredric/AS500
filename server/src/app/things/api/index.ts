@@ -44,6 +44,8 @@ import { authorize, deny, parseId, routeParam } from './apiHelpers.js';
 
 const upload = multer({
   storage: multer.memoryStorage(),
+  // Browsers send filenames as UTF-8; multer defaults to latin1 (mangles å ä ö).
+  defParamCharset: 'utf8',
   limits: { fileSize: 25 * 1024 * 1024 },
 });
 
@@ -51,6 +53,8 @@ const upload = multer({
 // caller of /complete-mesh, so a generous ceiling here is not a phone-upload risk.
 const meshUpload = multer({
   storage: multer.memoryStorage(),
+  // Browsers send filenames as UTF-8; multer defaults to latin1 (mangles å ä ö).
+  defParamCharset: 'utf8',
   limits: { fileSize: 200 * 1024 * 1024 },
 });
 

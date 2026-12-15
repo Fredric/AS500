@@ -18,6 +18,8 @@ import type { McpCallUser } from '../../core/mcp/contextSynth.js';
 
 const upload = multer({
   storage: multer.memoryStorage(),
+  // Browsers send filenames as UTF-8; multer defaults to latin1 (mangles å ä ö).
+  defParamCharset: 'utf8',
   limits: { fileSize: 25 * 1024 * 1024 },
 });
 
