@@ -67,13 +67,23 @@ export async function buildCRUDScreenForResume(
     return mainMenuScreen(session);
   }
 
-  if (mode === 'list') {
-    return await buildListScreen(config, session);
-  }
+  try {
+    if (mode === 'list') {
+      return await buildListScreen(config, session);
+    }
 
-  if (mode === 'confirm_delete') {
-    return await buildDeleteConfirmScreen(config, session);
-  }
+    if (mode === 'confirm_delete') {
+      return await buildDeleteConfirmScreen(config, session);
+    }
 
-  return await buildFormScreen(config, session);
+    return await buildFormScreen(config, session);
+  } catch (err) {
+    // Stale persisted context (e.g. a deleted folder) must not lock the user
+    // out on every resume — fall back to the main menu with a clean stack.
+    console.error(`Resume of ${session.currentScreen} failed, falling back to MAIN_MENU:`, err);
+    session.currentScreen = 'MAIN_MENU';
+    session.screenStack = [];
+    const { mainMenuScreen } = await import('../screens/mainMenu.js');
+    return mainMenuScreen(session);
+  }
 }
