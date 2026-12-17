@@ -36,6 +36,10 @@ services:
       # container's own filesystem and were lost on every recreate. as500-docs
       # mounts the same volume read-only at the same path to ingest them.
       - as500_documents:/app/server/data/documents
+      # My Things photos and worker output (source.jpg, processed.png,
+      # model.glb). Same problem as documents: without a volume they were
+      # wiped on every recreate while their database rows survived.
+      - as500_things:/app/server/data/things
     depends_on:
       postgres:
         condition: service_healthy
@@ -67,6 +71,8 @@ volumes:
   as500_documents:
     # Fixed name so the as500-docs compose project can mount it as external.
     name: as500_documents
+  as500_things:
+    name: as500_things
 
 networks:
   default:
