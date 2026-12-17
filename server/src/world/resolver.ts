@@ -25,9 +25,9 @@
 
 import type { CRUDContext, CRUDTableConfig } from '../core/crudtable/types.js';
 import { getConfig } from '../core/crudtable/registry.js';
-import { BOOKSHELF_CONFIG_ID } from './types.js';
 import type {
   ResolvedContents,
+  ResolvedModel,
   ResolvedScene,
   ResolvedThing,
   ThingBinding,
@@ -51,7 +51,7 @@ export interface WorldActor {
   permissions: Set<string>;
 }
 
-/** Exported so `documentsShelf.ts` reuses the same RBAC check rather than duplicating it. */
+/** Exported so `folders.ts` reuses the same RBAC check rather than duplicating it. */
 export function actorHasPermission(actor: WorldActor, key: string | undefined): boolean {
   if (!key) return true;
   if (actor.isAdmin) return true;
@@ -70,7 +70,7 @@ export function actorHasPermission(actor: WorldActor, key: string | undefined): 
  * AFTER the stored scope, so a binding can never widen access by naming another
  * user's id. This mirrors `injectFromAuth: 'userId'` on the MCP/REST surfaces.
  *
- * Exported so `documentsShelf.ts` builds contexts the identical way rather
+ * Exported so `folders.ts` builds contexts the identical way rather
  * than duplicating this reasoning.
  */
 export function synthesizeWorldContext(actor: WorldActor, scope: Record<string, unknown>): CRUDContext {
@@ -196,6 +196,10 @@ async function resolveRecordBinding(
   // several configs read it from ctx.editRecord instead (see documentsConfig).
   // Populate both so either convention resolves.
   ctx.editRecord = { id: recordId };
+  // A my_things/documents record id is ambiguous between a folder and an
+  // item; a record binding always means the item.
+  if (configId === 'my_things') ctx.editRecord.kind = 'thing';
+  if (configId === 'documents') ctx.editRecord.kind = 'file';
 
   const fn = call.service[call.method];
   if (typeof fn !== 'function') {
@@ -208,7 +212,7 @@ async function resolveRecordBinding(
 
   const numericId = Number(recordId);
   const sprite =
-    configId === 'my_things' && record.has_processed && Number.isFinite(numericId)
+    configId === 'my_things' && (record.hasProcessed || record.has_processed) && Number.isFinite(numericId)
       ? { url: `/api/things/${numericId}/image/processed`, recordId: numericId }
       : null;
 
@@ -221,6 +225,33 @@ async function resolveRecordBinding(
       truncated: false,
     },
     sprite,
+  };
+}
+
+/**
+ * The drawable side of a placed My Things object. The record itself was just
+ * read through the config (so access is already settled); this re-reads it as
+ * the actor to get mesh facts and its folder trail, both scoped to the actor.
+ */
+async function resolveModel(actor: WorldActor, recordId: number): Promise<ResolvedModel | null> {
+  if (!Number.isInteger(recordId)) return null;
+  const { readThingEntry, getThingFolderTrail, meshPathFor } = await import('../app/services/thingService.js');
+  const entry = await readThingEntry({ userId: actor.userId, kind: 'thing', id: recordId });
+  const folderId = typeof entry.parentFolderId === 'number' ? entry.parentFolderId : null;
+  const hasMesh = entry.hasMesh === true;
+  let meshBytes: number | null = null;
+  if (hasMesh) {
+    const { stat } = await import('fs/promises');
+    meshBytes = (await stat(meshPathFor(actor.userId, recordId)).catch(() => null))?.size ?? null;
+  }
+  return {
+    recordId,
+    name: String(entry.name ?? ''),
+    hasMesh,
+    meshVersion: typeof entry.meshVersion === 'string' ? entry.meshVersion : null,
+    meshBytes,
+    folderId,
+    folderTrail: await getThingFolderTrail({ userId: actor.userId, folderId }),
   };
 }
 
@@ -240,7 +271,8 @@ export async function resolveThing(
     reason: null,
     contents: null,
     service: null,
-    books: null,
+    model: null,
+    folder: null,
     note: null,
     door: null,
     sprite: null,
@@ -267,26 +299,29 @@ export async function resolveThing(
     switch (binding.kind) {
       case 'crud': {
         const result = { ...base, ...(await resolveCrudBinding(actor, binding.configId, binding.scope ?? {})) };
-        // A bookshelf additionally derives one "book" per subfolder of the
-        // same bound folder. This is a second, small query on top of the
-        // generic contents preview above — kept isolated in its own module
-        // rather than folded into resolveCrudBinding, which every other
-        // binding kind also relies on unchanged.
-        //
-        // Also checks binding.configId, not just thing.type: validation
-        // enforces the two agree on every write going forward, but a row
-        // written before that existed (or by hand, over REST/MCP, before
-        // this check) could disagree — better to show no books than a books
-        // list resolved against the wrong config entirely.
-        if (thing.type === 'bookshelf' && binding.configId === BOOKSHELF_CONFIG_ID && result.access === 'ok') {
-          const { resolveShelfBooks } = await import('./documentsShelf.js');
-          result.books = await resolveShelfBooks(actor, (binding.scope?.folderId as number | null | undefined) ?? null);
+        // A container says which folder it opens, by name, for the browser's
+        // breadcrumbs — only once access is settled, so a locked drawer never
+        // leaks its folder's name.
+        const { isFolderSource, folderName } = await import('./folders.js');
+        if (result.access === 'ok' && isFolderSource(binding.configId)) {
+          const raw = binding.scope?.folderId;
+          const n = raw === null || raw === undefined || raw === '' ? null : Number(raw);
+          const folderId = n !== null && Number.isInteger(n) ? n : null;
+          const name = await folderName(actor, binding.configId, folderId);
+          result.folder = { source: binding.configId, folderId, name: name ?? thing.label };
         }
         return result;
       }
 
-      case 'record':
-        return { ...base, ...(await resolveRecordBinding(actor, binding.configId, binding.recordId)) };
+      case 'record': {
+        const result = { ...base, ...(await resolveRecordBinding(actor, binding.configId, binding.recordId)) };
+        // A placed My Things object also carries what the room needs to draw
+        // it (its GLB) and to find it again ("Show in its folder").
+        if (thing.type === 'thing' && binding.configId === 'my_things' && result.access === 'ok') {
+          result.model = await resolveModel(actor, Number(binding.recordId));
+        }
+        return result;
+      }
 
       case 'workstation':
       case 'agent':

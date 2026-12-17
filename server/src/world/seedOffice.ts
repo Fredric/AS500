@@ -71,7 +71,17 @@ async function main(): Promise<void> {
       ...fields,
     } as Parameters<typeof createThing>[0]);
 
-  const desk = await place({ label: `${user.username}'s Desk`, type: 'desk', zone: 'north_east' });
+  // A desk opens one folder — here the root of My Documents.
+  await place({
+    label: `${user.username}'s Desk`, type: 'desk', zone: 'north_east',
+    bindingKind: 'crud', bindingTarget: 'documents',
+  });
+
+  // A filing cabinet holds drawers; each drawer opens its own folder.
+  const cabinet = await place({ label: 'Filing Cabinet', type: 'cabinet', zone: 'north_west' });
+
+  // An unconnected box — click it in the office to choose a folder.
+  await place({ label: 'New Box', type: 'box', zone: 'south_west' });
 
   await place({
     label: 'Workstation', type: 'workstation', zone: 'north_east',
@@ -88,7 +98,7 @@ async function main(): Promise<void> {
     bindingKind: 'service', bindingTarget: 'docs-api',
   });
 
-  // Bind a drawer in the desk to a folder the user actually owns.
+  // Bind the cabinet's first drawer to a folder the user actually owns.
   const [folder] = await db
     .select({ id: documentFolders.id, name: documentFolders.name })
     .from(documentFolders)
@@ -96,35 +106,35 @@ async function main(): Promise<void> {
     .orderBy(asc(documentFolders.id))
     .limit(1);
 
-  if (folder) {
+  for (let i = 1; i <= 3; i++) {
+    const bound = i === 1 && folder;
     await createThing({
       userId: user.id,
       spaceId,
-      parentThingId: desk.id as number,
-      label: folder.name,
+      parentThingId: cabinet.id as number,
+      label: bound ? folder.name : `Drawer ${i}`,
       type: 'drawer',
-      slot: 'drawer_1',
-      bindingKind: 'crud',
-      bindingTarget: 'documents',
-      bindingScope: `folderId=${folder.id}`,
+      slot: `drawer_${i}`,
+      bindingKind: bound ? 'crud' : 'none',
+      bindingTarget: bound ? 'documents' : '',
+      bindingScope: bound ? `folderId=${folder.id}` : '',
     });
-    console.log(`Put a drawer in the desk bound to folder '${folder.name}' (id ${folder.id}).`);
+  }
+  if (folder) {
+    console.log(`Put a cabinet with 3 drawers; drawer 1 opens folder '${folder.name}' (id ${folder.id}).`);
   } else {
     console.log(
-      `${user.username} has no document folders, so the desk has no bound drawer.\n` +
+      `${user.username} has no document folders, so no drawer is connected yet.\n` +
       `Create one under My Documents, then re-run with --reset.`,
     );
   }
 
-  // A bookshelf at the root of My Documents — one book per top-level folder,
-  // derived live. Bound to root (no scope), so it works even with zero
-  // folders (an empty shelf) rather than needing the same real-folder lookup
-  // the drawer above does.
+  // A bookshelf at the root of My Things — works even with zero folders.
   await place({
-    label: 'Documents Shelf', type: 'bookshelf', zone: 'north_east',
-    bindingKind: 'crud', bindingTarget: 'documents',
+    label: 'Things Shelf', type: 'bookshelf', zone: 'east',
+    bindingKind: 'crud', bindingTarget: 'my_things',
   });
-  console.log(`Put a bookshelf at the root of My Documents.`);
+  console.log(`Put a bookshelf at the root of My Things.`);
 
   // A post-it — Phase 2's "objects that own data" class. Bound kind:'none'
   // (the seed's own default), it owns a world_notes row keyed by its own

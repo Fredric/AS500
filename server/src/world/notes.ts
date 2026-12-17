@@ -1,13 +1,13 @@
 /**
  * Resolves the payload of a `type: 'postit'`/`'board'` thing.
  *
- * Kept isolated from `resolver.ts`, the same way `documentsShelf.ts` is, and
+ * Kept isolated from `resolver.ts`, the same way `folders.ts` is, and
  * for the same reason: it goes through `getConfig('world_notes')` — never a
  * raw table query — reusing the exact RBAC + context-building path
  * `resolver.ts` already established (`actorHasPermission`,
  * `synthesizeWorldContext`), so a postit has no world-specific access rule
  * either. A dynamic import from `resolver.ts` avoids a circular import, the
- * same idiom `documentsShelf.ts` and `menuRuntime.ts` already use.
+ * same idiom `folders.ts` and `menuRuntime.ts` already use.
  */
 
 import { getConfig } from '../core/crudtable/registry.js';

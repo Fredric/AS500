@@ -96,11 +96,16 @@ export const thingsConfig: CRUDTableConfig = {
       form: {
         required: true,
         hint: `(${THING_TYPES.slice(0, 6).join(', ')}, ...)`,
-        // A 'bookshelf' may only bind to documents — cross-field, so it lives
-        // here rather than on bindingKind, and it always runs because Type is
-        // always visible.
+        // Containers open a folder (or nothing yet); a placed 'thing' is one
+        // My Things record — cross-field, so it lives here rather than on
+        // bindingKind, and it always runs because Type is always visible.
         validators: [
-          (ctx) => worldService.validateShelfBinding(
+          (ctx) => worldService.validateContainerBinding(
+            ctx.values.type ?? '',
+            ctx.values.bindingKind ?? 'none',
+            ctx.values.bindingTarget ?? '',
+          ),
+          (ctx) => worldService.validatePlacedThingBinding(
             ctx.values.type ?? '',
             ctx.values.bindingKind ?? 'none',
             ctx.values.bindingTarget ?? '',
@@ -399,8 +404,12 @@ export const thingsConfig: CRUDTableConfig = {
       'key for kind "service", the user id for kind "agent", and the destination ' +
       'space\'s key for kind "door". Objects nest via parentThingId, which is the ' +
       'furniture tree, NOT the data hierarchy. Placing an object never copies data. ' +
-      'A type "bookshelf" must bind to the "documents" config — it shows one book ' +
-      'per subfolder, derived live, never stored as separate objects. Types "postit" ' +
+      'Containers (types "desk", "drawer", "box", "bookshelf", "crate") open exactly ' +
+      'one folder: bindingKind "crud" with bindingTarget "documents" or "my_things" ' +
+      'and bindingScope "folderId=N" (empty = root), or bindingKind "none" when not ' +
+      'connected yet. A "cabinet" holds drawers (children). A type "thing" is a My ' +
+      'Things record placed in the room: bindingKind "record", bindingTarget ' +
+      '"my_things", bindingScope = the record id. Types "postit" ' +
       'and "board" are the exception: they must have bindingKind "none" and instead ' +
       'own their own text via the world_notes tool, scoped by this object\'s own id ' +
       'as thingId. A type "door" must have bindingKind "door" (and only a "door" ' +

@@ -1,5 +1,5 @@
 /**
- * Floorplan layout.
+ * Room layout — shared by the 3D and Plan cameras.
  *
  * `transform` on a thing is a renderer *hint*, and most objects will not have
  * one — nobody wants to type coordinates into a green screen to put a desk in a
@@ -37,12 +37,14 @@ export interface Placed {
 const FOOTPRINT: Record<string, [number, number]> = {
   desk: [4, 2.4],
   workstation: [2, 1.6],
-  cabinet: [2.8, 3],
+  cabinet: [1.8, 1.5],
   drawer: [2, 1.2],
   shelf: [4, 1.2],
-  bookshelf: [5, 2.4],
+  bookshelf: [3.2, 1],
   rack: [2.8, 3.2],
   box: [1.6, 1.6],
+  crate: [2.2, 1.5],
+  thing: [1.4, 1.4],
   board: [4.4, 1],
   postit: [1, 1],
   album: [1.6, 1.2],
@@ -50,7 +52,7 @@ const FOOTPRINT: Record<string, [number, number]> = {
   plant: [1.2, 1.2],
 };
 
-function footprint(type: string): [number, number] {
+export function footprint(type: string): [number, number] {
   return FOOTPRINT[type] ?? [2, 1.6];
 }
 
@@ -133,4 +135,45 @@ export function layoutThings(things: ResolvedThing[]): Placed[] {
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
+}
+
+/**
+ * A quarter turn clockwise about the object's centre, kept inside the room.
+ * Returns the new top-left corner (to a tenth of a unit) and facing — what
+ * `MOVE_THING` stores. Shared by the room's ↻ handle and the panel's Turn 90°.
+ */
+export function quarterTurnAbout(p: Pick<Placed, 'x' | 'y' | 'w' | 'h' | 'rot'>): { x: number; y: number; rot: Rotation; w: number; h: number } {
+  const rot = quarterTurn(p.rot + 90);
+  const w = p.h;
+  const h = p.w;
+  const tenth = (v: number) => Math.round(v * 10) / 10;
+  return {
+    x: tenth(clamp(p.x + p.w / 2 - w / 2, 0, ROOM_W - w)),
+    y: tenth(clamp(p.y + p.h / 2 - h / 2, 0, ROOM_H - h)),
+    rot,
+    w,
+    h,
+  };
+}
+
+/**
+ * A free spot for a new object of footprint `type`, scanning the room in a
+ * coarse grid and avoiding everything already placed. Falls back to the
+ * centre when the room is full.
+ */
+export function freeSpot(type: string, placed: Placed[]): { x: number; y: number } {
+  const [w, h] = footprint(type);
+  const gap = 0.3;
+  const hits = (x: number, y: number) =>
+    placed.some((p) => x < p.x + p.w + gap && x + w + gap > p.x && y < p.y + p.h + gap && y + h + gap > p.y);
+  // Centre-out, so things land in the open middle of the room first.
+  const spots: Array<[number, number]> = [];
+  for (let y = 1; y <= ROOM_H - h - 1; y += 1) {
+    for (let x = 1; x <= ROOM_W - w - 1; x += 1) spots.push([x, y]);
+  }
+  const cx = ROOM_W / 2 - w / 2;
+  const cy = ROOM_H / 2 - h / 2;
+  spots.sort((a, b) => Math.hypot(a[0] - cx, a[1] - cy) - Math.hypot(b[0] - cx, b[1] - cy));
+  const found = spots.find(([x, y]) => !hits(x, y));
+  return found ? { x: found[0], y: found[1] } : { x: Math.round(cx * 10) / 10, y: Math.round(cy * 10) / 10 };
 }
