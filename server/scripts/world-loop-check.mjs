@@ -242,7 +242,7 @@ async function main() {
   });
   const { access_token: token } = await tokenRes.json();
 
-  const sceneRes = await fetch(`${WORLD_URL}/api/space/${SPACE_KEY}?token=${encodeURIComponent(token)}`);
+  const sceneRes = await fetch(`${WORLD_URL}/world/api/space/${SPACE_KEY}?token=${encodeURIComponent(token)}`);
   check('world server resolved the scene', sceneRes.ok, `HTTP ${sceneRes.status}`);
   const scene = await sceneRes.json();
 
@@ -256,7 +256,7 @@ async function main() {
     `world says ${drawer?.contents?.count}, terminal listed the same folder`,
   );
 
-  const unauth = await fetch(`${WORLD_URL}/api/space/${SPACE_KEY}`);
+  const unauth = await fetch(`${WORLD_URL}/world/api/space/${SPACE_KEY}`);
   check('the world refuses an unauthenticated read', unauth.status === 401, `HTTP ${unauth.status}`);
 
   // --- the room is shared ------------------------------------------------
@@ -268,7 +268,7 @@ async function main() {
 /** Open two world sockets and prove each sees the other in the room. */
 function worldSocket(token) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`${WORLD_URL.replace(/^http/, 'ws')}/ws?token=${encodeURIComponent(token)}`);
+    const ws = new WebSocket(`${WORLD_URL.replace(/^http/, 'ws')}/world/ws?token=${encodeURIComponent(token)}`);
     const seen = [];
     ws.on('message', (raw) => seen.push(JSON.parse(raw.toString())));
     ws.on('error', reject);

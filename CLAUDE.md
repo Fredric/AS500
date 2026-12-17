@@ -580,7 +580,7 @@ mounted *inside* the world (`client/src/world/App.tsx`) in two roles:
 The `Terminal` is mounted once and never unmounted (a stable tree across the
 auth transition) so its WebSocket session survives being hidden/reshown.
 `client/src/styles/terminal.css` is imported before `world.css` so the office's
-own light theme wins on shared base rules.
+own dark theme wins on shared base rules.
 
 ### The binding — the one idea everything rests on
 
@@ -681,27 +681,67 @@ Both Office Layout screens are ordinary CRUDTable configs, so they also carry
 `mcp` and `api` blocks: **an agent can rearrange the office**, audited like
 everything else.
 
-### Bookshelves — browsing My Documents folders as furniture
+### One room, two views — containers, placed things, arranging
 
-`type: 'bookshelf'` is a distinct furniture type (not the generic `'shelf'`,
-which stays a plain label — see `seedOffice.ts`'s unrelated `motorcycles`-bound
-"Garage Shelf") that must bind to `documents` (`BOOKSHELF_CONFIG_ID` in
-`world/types.ts`) — enforced on every write path via
-`validateShelfBinding()`. Its books are one per direct subfolder, **derived
-live** on every resolve (`documentsShelf.ts`), never stored as separate
-`world_things` — the same "no copied data" rule as everything else here.
+The office client is **one** React Three Fiber scene (`client/src/world/room/`)
+seen through one orthographic camera with two presets (`CameraRig.tsx`):
+**3D** (tilted, orbits in 90° steps, zoom 0.6–1.6) and **Plan** (straight down —
+this replaced the old SVG floorplan). There is no separate 2D renderer and no
+first-person mode any more. Furniture is drawn from box parts (`furniture.ts`),
+placed by the same `layoutThings()`/`footprint()` (`layout.ts`) the server's
+`transform`/`zone` feed. The page has three columns that share **one
+selection**: the left rail (`rail/RoomRail.tsx`, every container and placed
+thing, with a filter), the room, and the right panel (`panel/RightPanel.tsx`).
+The look is a single dark theme in `world.css` (no theme picker).
 
-Books render as clickable spines directly on the floorplan shape (capped, with
-an overflow tab), and the side panel always lists the complete set as a
-fallback. Clicking a book opens a modal (`DocumentsBrowserModal.tsx`) that can
-descend to arbitrary depth via a client-side breadcrumb stack — the server is
-only ever asked for folder ids the client already saw, never to go "up" past
-the book it was opened from. New WS pair: `BROWSE_DOCUMENTS_FOLDER` →
-`DOCUMENTS_FOLDER`.
+**Containers** — `CONTAINER_TYPES` = `desk`, `drawer`, `box`, `bookshelf`,
+`crate`. Each binds to **exactly one folder**:
+`{ kind: 'crud', configId: 'documents' | 'my_things', scope: { folderId } }`
+(`folderId` absent = the top level), or `{ kind: 'none' }` = not connected yet.
+`validateContainerBinding()` (`worldService.ts`) enforces that on every write
+path — terminal form, MCP, REST and the office. Colour follows the binding:
+amber = documents, green = things, dashed = unbound, grey/locked = denied.
+Clicking one opens the panel's folder browser (`panel/FolderBrowser.tsx`):
+breadcrumbs, up, child folders with counts, search within the folder,
+documents as a file list, things as live 3D preview cards. The last path is
+remembered per container per user in `localStorage`
+(`as500.world.path.<userId>.<thingId>`, `useFolderPaths.ts`), and is dropped
+when the container is re-bound.
 
-The office's own visual language is a plain, ordinary light UI
-(`client/src/world/world.css`) — not the terminal's green phosphor theme,
-which stays confined to `client/src/styles/terminal.css`.
+- **Cabinet** — `cabinet` holds real child `drawer` objects (`slot drawer_N`),
+  each bound to its own folder. A desk holding drawers behaves the same way.
+  Drawers are **stored** objects, never derived from subfolders any more.
+  Selecting the cabinet opens its last-used (or first) drawer; the panel shows
+  drawer tabs, and its Rename/Remove act on the cabinet. Removing a cabinet from
+  the office takes its drawers with it (`DELETE_THING`); any other child still
+  blocks the delete, as `deleteThing()` does everywhere.
+- **Connect / Change folder** — an unbound container opens `FolderConnect.tsx`
+  (Documents or Things, then pick a folder; the top level is valid). Change
+  folder is **owner or admin only**, containers only, and refused for a holder.
+- **+ Add object** (`panel/AddObjectDialog.tsx`) — desk, cabinet (1–6 drawers),
+  box, bookshelf or crate, optional folder, then click the floor. Created
+  through `createThing()` and audited (`source: 'world'`).
+
+**Placed things** — "Place in room" on a My Things card creates a `type:
+'thing'` object bound `{ kind: 'record', configId: 'my_things', recordId }`
+(`validatePlacedThingBinding()`), once per space (`PLACE_THING`; placing again
+returns the existing one). The room renders its TRELLIS GLB from
+`GET /world/api/things/:id/mesh` (owner only, `meshPathFor()`), falling back to
+the sprite, then a block. Its panel (`ThingDetail.tsx`) shows file/size/folder/
+facing and offers **Turn 90°**, **Show in its folder** (opens the deepest
+My Things container on its folder trail at that folder) and **Put back**
+(deletes the room object, never the record).
+
+**Arranging** — Plan view only, behind the **Arrange** toggle: drag to move,
+↻ to quarter-turn about the centre (`quarterTurnAbout()`), saved as
+`transform {x, y, rot}` via `MOVE_THING`. Only owner/admin (or unowned objects)
+can move. `rot`: 0 faces south, clockwise quarter turns.
+
+`WELCOME {me: {userId, username, isAdmin}}` is sent after the world socket
+authenticates so the client can apply these owner/admin rules and key its
+remembered paths. `BROWSE_FOLDER {source, folderId}` → `FOLDER` returns child
+folders with counts plus file or thing fields; `source` is checked against
+`FOLDER_SOURCES` — a client can never point a browse at an arbitrary config.
 
 ### Notes — objects that own their own text (Phase 2)
 
@@ -709,26 +749,25 @@ which stays confined to `client/src/styles/terminal.css`.
 binding to existing data, they own it. They still bind `kind: 'none'` — a
 note's scope is its own thing id, which doesn't exist yet at placement time,
 so no ordinary binding fits — and `validateNoteBinding()` enforces that on
-every write path exactly like `validateShelfBinding()` does for bookshelves.
+every write path exactly like `validateContainerBinding()` does for containers.
 
 The payload is still a real, registered `CRUDTableConfig` (`world_notes`,
 `configs/notesConfig.ts`), scoped by `thingId` the same way `documentsConfig`
 is scoped by `folderId` — **not** a special-cased table only the resolver
 knows about, so RBAC/MCP/REST all work unchanged. `resolver.ts` resolves it
 through the identical config-registry path every other binding uses
-(`notes.ts`, parallel to `documentsShelf.ts`), keyed by `thing.id` rather than
+(`notes.ts`, parallel to `folders.ts`), keyed by `thing.id` rather than
 a stored scope. A never-written note resolves `access: 'ok', note: null` — an
 empty post-it is a normal state, not an error.
 
-The floorplan's own textarea (not CRUDTable-driven — the floorplan has no
+The office panel's own textarea (not CRUDTable-driven — the office has no
 form renderer) writes through one new WS message, `SET_NOTE`, replying with
 the existing `THING_CHANGED` message. It audits itself
 (`source: 'world'`, a new `AuditSource` variant) so the existing
 `onAuditEvent()` → dirty-room → rebuild pipeline broadcasts the change to
 every other viewer with no bespoke fan-out code. The terminal's own form
-(reached the same way a bookshelf's books aren't — via `openUI` on the
-`postit`/`board` row) stays the short, single-line version; the graphical
-panel's textarea is the ceiling, same split the bookshelf modal makes for
+(reached via `openUI` on the `postit`/`board` row) stays the short, single-line version; the graphical
+panel's textarea is the ceiling, the same split the folder browser makes for
 depth the green screen can't show. Because a note already exists after
 seeding/placement, `world_notes`'s `create` operation deliberately calls the
 same upsert-by-`thingId` function `update` does — a strict insert there would
@@ -776,56 +815,11 @@ way `chatService.ts` mints one for a live agent turn — not a simulated audit
 row — confirming the whole path from a genuine `as500-ai` tool call through
 to an amber avatar in the room, and its disappearance after the timeout.
 
-### First-person 3D (Phase 4)
-
-`client/src/world/three/` is a second renderer for the *same* state
-`Floorplan.tsx` already consumes (`scene`, `actors`, `opened`, `browse`) —
-zero changes to the server, the WS protocol, or `resolver.ts`, per the
-roadmap's own framing of Phase 4 as a renderer swap. A topbar toggle in
-`App.tsx` (`view: '2d' | '3d'`) switches which one renders; **2D stays the
-default** for now — zero regression risk to the working view.
-
-**No protocol change was needed for movement.** `Presence.pose` was already
-`{x, y, rot}`; 3D reinterprets the same ground-plane pair as `(x, z)` with
-`y` as height computed client-side and never sent, and reuses `rot` as yaw
-directly. `layout.ts`'s `layoutThings()`/`FOOTPRINT` are reused verbatim for
-both 3D placement and collision boxes — `PlayerController.tsx` does simple
-per-axis AABB sliding collision, sub-stepped (`MAX_STEP`) so a frame hitch
-can never let a single step tunnel through a thin object.
-
-**Assets are primitives for now** (boxes, `MeshStandardMaterial`, no GLTF
-pipeline) — `heights.ts`'s `MODEL_FOR_TYPE` lookup returns `null` for every
-type today, read but unused, so a future model swap touches one table, not
-`ThingMesh.tsx`'s structure.
-
-**Interaction**: `InteractionHUD.tsx` raycasts forward from camera center
-each frame (not the mouse pointer, which is locked/hidden) and E triggers
-the *same* `onSelect`/`onOpenBook` callbacks `Floorplan.tsx`'s click handler
-already uses — a new input trigger for an existing interaction, not a new
-one. One real bug worth remembering if this file is touched again: a
-thing's `<lineSegments>` edge overlay is a *child* of the tagged `<mesh>`
-and is very often the nearer of the two raycast hits, but isn't itself
-tagged — the hit-resolution loop must fall back to `object.parent.userData`,
-not just `object.userData`, or every raycast against an edge silently
-misses.
-
-**Pointer lock lifecycle**: opening `ThingPanel`/`DocumentsBrowserModal`
-must release pointer lock so normal DOM interaction works, and re-acquire on
-close — `Scene3D.tsx`'s `overlayOpen` prop (`Boolean(selected) ||
-Boolean(openBook)` in `App.tsx`) is the only place the two render trees need
-to know about each other's state, for this one reason.
-
-Verified against the real server: walking into a bound object shows "Press
-E", E opens the identical `ThingPanel` the 2D view opens, and pointer lock
-correctly releases for it — confirmed with a temporary REST-placed object at
-a known position (pointer lock itself cannot be driven from an automated
-headless browser; mouselook needs a manual check in a real tab).
-
 ### Doors between spaces (Phase 5)
 
 `type: 'door'` is bound `{ kind: 'door', spaceKey, spaceId, spaceName }` to
-another `world_spaces` row, and walking into it (2D click, 3D "Press E", or
-Enter in the terminal) moves you there via `enterSpace()` — which already
+another `world_spaces` row, and going through it (**Go through** in its
+panel, or Enter in the terminal) moves you there via `enterSpace()` — which already
 existed and needed **no changes at all**: `ENTER_SPACE` already resets the
 avatar to the same default entry pose every space entry uses.
 
@@ -855,24 +849,6 @@ already climbed the furniture tree (`parentThingId`) one level at a time; a
 the furniture tree first, and only once it's exhausted, pop one space level
 instead of leaving the screen.
 
-### Themes (2D floorplan)
-
-The office has switchable visual themes — a dropdown in the top bar, stored per
-browser in `localStorage` (`as500.world.theme`), never on the server. `themes.ts`
-holds the registry (`THEMES`) and `useTheme()`, which sets `data-theme` on `<html>`.
-
-- **Garage** (default) — graphite/steel/concrete, one enamel-green action colour,
-  mono figures, white inventory label tags, and top-down furniture symbols
-  (`components/FurnitureSymbol.tsx`). From the "Garage" design system.
-- **Classic** — the original plain light UI; `symbols: false`, so no symbols or tags.
-
-**Adding a theme:** add an entry to `THEMES`, and a `theme-<id>.css` (imported in
-`main.tsx`) that defines `:root[data-theme='<id>']` variables (`--w-*`, fonts,
-`--w-sym-*`) and any rules it needs. Set `symbols: true` only if it wants the symbol
-and label-tag layer. Every object also carries a front marker (`rot` in its
-transform: 0 = faces south, clockwise quarter turns) in every theme. The 3D view is
-not themed yet.
-
 ### Spatial model
 
 The server owns **containment** (`parent_thing_id`, `slot`, `zone`), not
@@ -894,9 +870,10 @@ everyone's browser.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/health` | Liveness |
-| `GET` | `/api/spaces` | Every space, for a picker |
-| `GET` | `/api/space/:key` | The resolved scene — curl-testable |
-| `WS` | `/ws` | `ENTER_SPACE` / `MOVE` / `OPEN_THING` → `SCENE` / `PRESENCE` / `THING_OPENED` |
+| `GET` | `/world/api/spaces` | Every space, for a picker |
+| `GET` | `/world/api/space/:key` | The resolved scene — curl-testable |
+| `GET` | `/world/api/things/:id/mesh` | A My Things record's GLB model — owner only |
+| `WS` | `/world/ws` | `ENTER_SPACE` / `MOVE` / `OPEN_THING` / `BROWSE_FOLDER` / `CREATE_THING` / `PLACE_THING` / `UPDATE_THING` / `MOVE_THING` / `DELETE_THING` / `SET_NOTE` → `WELCOME` / `SCENE` / `PRESENCE` / `THING_OPENED` / `FOLDER` / `THING_CHANGED` / `THING_REMOVED` |
 
 Auth is the terminal's own access token (`?token=` or `Bearer`) — no new
 credential, no new session type.
@@ -922,14 +899,15 @@ credential, no new session type.
 | Office Layout configs | `server/src/world/configs/` |
 | Registration (configs + menu) | `server/src/world/bootstrap.ts` |
 | Demo room seeder (`npm run seed:office`) | `server/src/world/seedOffice.ts` |
-| Bookshelf books + browse | `server/src/world/documentsShelf.ts` |
+| Folder browse, counts, folder names | `server/src/world/folders.ts` |
 | Note payload service + config | `server/src/world/services/notesService.ts`, `configs/notesConfig.ts` |
 | Note resolution (`resolver.ts` support) | `server/src/world/notes.ts` |
 | Agent presence from the audit feed | `server/src/world/agentPresence.ts` |
 | Live service health subscription | `server/src/monitor/index.ts` (`getLastSnapshot`/`onSnapshot`), `server/src/world/serviceStatus.ts` |
-| 2D floorplan client | `client/src/world/`, `client/office.html` |
-| First-person 3D client | `client/src/world/three/` |
-| File-explorer modal | `client/src/world/components/DocumentsBrowserModal.tsx` |
+| Room (one R3F scene, two cameras) | `client/src/world/room/` (`Room.tsx`, `CameraRig.tsx`, `furniture.ts`, `FurnitureMesh.tsx`, `PlacedThingMesh.tsx`, `GlbModel.tsx`) |
+| Left rail | `client/src/world/rail/RoomRail.tsx` |
+| Right panel (browser, connect, thing detail, objects, add dialog) | `client/src/world/panel/` |
+| Remembered path per container | `client/src/world/useFolderPaths.ts` |
 | Audit change feed | `server/src/core/audit/writer.ts` (`onAuditEvent`) |
 
 ### Verification
@@ -942,10 +920,6 @@ npx playwright test tests/world-office.spec.ts
 `world-loop-check.mjs` drives the real terminal WebSocket and asserts that the
 green screen, `curl :3006`, and the resolved scene all agree on one binding. If
 they ever disagree, the model is wrong — that script is what says so.
-
-> 3D is a later phase: it swaps `client/src/world/`'s renderer against this same
-> protocol. The 2D floorplan then stays on as the world's debug tool, the way the
-> ingest monitor is for the RAG stack.
 
 ---
 
@@ -1177,7 +1151,7 @@ Test files:
 - `tests/scrollable-subfile.spec.ts` – Subfile pagination
 - `tests/time-registration-crud.spec.ts` – Add/edit/delete (uses opt-field workflow, option 6)
 - `tests/keyboard-navigation.spec.ts` – Arrow key nav, Enter, shortcut keys, mouse click (option 7, CRUDTable)
-- `tests/world-office.spec.ts` – Virtual office floorplan: a bound object resolves to real records, and is refused for another user
+- `tests/world-office.spec.ts` – Virtual office: containers open their folders (to any depth, path remembered), are refused for another user, connect from the panel; notes, doors, 3D/Plan switch
 
 ---
 

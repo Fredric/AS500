@@ -258,6 +258,24 @@ export async function getThingBreadcrumbPath(params: {
   return parts.length > 0 ? `/${parts.join('/')}` : '/';
 }
 
+/** The folders from the root down to `folderId`, with ids — for jumping a
+ *  folder browser straight to where a Thing lives. Empty for the root. */
+export async function getThingFolderTrail(params: {
+  userId: number;
+  folderId: number | null;
+}): Promise<Array<{ id: number; name: string }>> {
+  const trail: Array<{ id: number; name: string }> = [];
+  let currentId: number | null = params.folderId;
+  // Bounded walk: a corrupt parent cycle must not hang the resolver.
+  for (let i = 0; currentId !== null && i < 64; i++) {
+    const folder = await getThingFolderForUser(params.userId, currentId);
+    if (!folder) break;
+    trail.unshift({ id: folder.id, name: folder.name });
+    currentId = folder.parent_id;
+  }
+  return trail;
+}
+
 /** Every folder the user owns, with its full path — for the "move to folder"
  *  picker, where walking the tree one level at a time would be unusable. */
 export async function listThingFolderPaths(params: {

@@ -6,7 +6,7 @@
  * Kept out of `services/worldService.ts` on purpose: that module owns
  * *placement* and never reads application data, while a picker has to look at
  * document folders, motorcycles, users and the service registry to offer their
- * identifiers. Same reason `documentsShelf.ts` and `serviceStatus.ts` are their
+ * identifiers. Same reason `folders.ts` and `serviceStatus.ts` are their
  * own modules.
  *
  * Every function returns `{ id, title }` rows: `id` is exactly what gets stored

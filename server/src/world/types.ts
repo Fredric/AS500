@@ -6,6 +6,8 @@
  * in step (same arrangement as `server/src/monitor/types.ts`).
  */
 
+import type { WorldIcon } from '../core/crudtable/types.js';
+
 // ============================================
 // Bindings — what an object in the room IS
 // ============================================
@@ -54,18 +56,31 @@ export const THING_BINDING_KINDS: ThingBindingKind[] = [
 /** Object types the renderers know how to draw. Additive — unknown types draw as a crate. */
 export const THING_TYPES = [
   'desk', 'cabinet', 'drawer', 'shelf', 'bookshelf', 'box', 'workstation',
-  'board', 'postit', 'album', 'rack', 'door', 'plant',
+  'board', 'postit', 'album', 'rack', 'door', 'plant', 'crate',
+  /** A My Things object taken out of its folder and placed in the room. */
+  'thing',
 ] as const;
 
 export type ThingType = (typeof THING_TYPES)[number];
 
 /**
- * The one config a `'bookshelf'` may bind to. `'bookshelf'` is a distinct type
- * from the generic `'shelf'` specifically so this constraint is new furniture,
- * not a retroactive rule on furniture that already existed with no such limit
- * (`seedOffice.ts` places a plain `type:'shelf'` bound to `motorcycles`).
+ * The configs a box, desk or bookshelf can be connected to as a folder. The
+ * value is the config id itself. See `folders.ts`.
  */
-export const BOOKSHELF_CONFIG_ID = 'documents';
+export const FOLDER_SOURCES = ['documents', 'my_things'] as const;
+export type FolderSource = (typeof FOLDER_SOURCES)[number];
+
+/**
+ * Containers: furniture that opens exactly one folder (My Documents or My
+ * Things), or is not connected yet. A `cabinet` is not one — it holds drawers,
+ * and each drawer is a container of its own.
+ */
+export const CONTAINER_TYPES = ['desk', 'drawer', 'box', 'bookshelf', 'crate'] as const;
+export type ContainerType = (typeof CONTAINER_TYPES)[number];
+
+/** The furniture types the office's "+ Add object" dialog can create. */
+export const FOLDER_FURNITURE_TYPES = ['desk', 'cabinet', 'box', 'bookshelf', 'crate'] as const;
+export type FolderFurnitureType = (typeof FOLDER_FURNITURE_TYPES)[number];
 
 // ============================================
 // Persisted shape
@@ -134,11 +149,12 @@ export interface ResolvedContents {
 }
 
 /**
- * One subfolder of a bookshelf's bound folder, rendered as a book.
+ * One subfolder of a bookshelf's or desk's bound folder, rendered as a book or
+ * a drawer.
  *
- * Never a `world_things` row: derived live from `document_folders` on every
- * resolve, exactly like `ResolvedContents.preview` — a bookshelf is a lens,
- * not a cache. See `documentsShelf.ts`.
+ * Never a `world_things` row: derived live from the bound folder on every
+ * resolve, exactly like `ResolvedContents.preview` — the furniture is a lens,
+ * not a cache. See `folders.ts`.
  */
 export interface ResolvedBook {
   id: number;
@@ -156,6 +172,19 @@ export interface ResolvedNote {
   updatedAt: string;
 }
 
+/** A placed My Things object: what the room needs to draw and describe it. */
+export interface ResolvedModel {
+  recordId: number;
+  name: string;
+  hasMesh: boolean;
+  /** Changes on every re-mesh; the client appends it to the mesh URL to bust caches. */
+  meshVersion: string | null;
+  /** GLB size in bytes, when a model exists. */
+  meshBytes: number | null;
+  folderId: number | null;
+  folderTrail: Array<{ id: number; name: string }>;
+}
+
 export interface ResolvedThing extends WorldThingRow {
   access: ResolvedAccess;
   /** Human-readable reason when `access` is not `ok`. Safe to show in a UI. */
@@ -164,8 +193,18 @@ export interface ResolvedThing extends WorldThingRow {
   contents: ResolvedContents | null;
   /** Populated for `kind: 'service'` bindings — health from the ingest monitor probes. */
   service: { status: string; detail: string | null } | null;
-  /** Populated only for `type: 'bookshelf'` things whose binding resolved `ok`. */
-  books: ResolvedBook[] | null;
+  /**
+   * Populated only for `type: 'thing'` (a placed My Things object) whose
+   * record the viewer can read. `folderTrail` runs from the source root down
+   * to the thing's folder — for "Show in its folder".
+   */
+  model: ResolvedModel | null;
+  /**
+   * Populated for containers bound to a folder source that resolved `ok`:
+   * which folder they open, with its display name (the source's own name for
+   * its root).
+   */
+  folder: { source: FolderSource; folderId: number | null; name: string } | null;
   /** Populated only for `type: 'postit'`/`'board'` things — `null` body means never written. */
   note: ResolvedNote | null;
   /** Populated for `kind: 'door'` bindings whose target space resolved live — not the cached spaceId. */
@@ -209,14 +248,29 @@ export interface Presence {
 // Wire protocol (:3006 /ws)
 // ============================================
 
-/** One row in a bookshelf's file-explorer modal — a folder or a file. */
-export interface DocumentsBrowseEntry {
+/** One row in the folder browser — a subfolder or an item (document / thing). */
+export interface FolderEntry {
   id: number;
-  kind: 'folder' | 'file';
+  kind: 'folder' | 'item';
   name: string;
-  fileType: string;
-  sizeBytes: number | null;
-  modifiedAt: string;
+  icon?: WorldIcon;
+  /** World-server image path (a My Things sprite). */
+  image?: string;
+  tone?: 'ok' | 'busy' | 'warn';
+  /** Short secondary text: file type and size, or a thing's status. */
+  detail?: string;
+  /** Folders only: direct child counts. Omitted when not counted (very large folders). */
+  folders?: number;
+  items?: number;
+  /** Documents only. */
+  fileType?: string;
+  sizeBytes?: number | null;
+  modifiedAt?: string;
+  /** My Things only. */
+  hasMesh?: boolean;
+  meshVersion?: string | null;
+  hasSprite?: boolean;
+  status?: string;
 }
 
 export type WorldClientMessage =
@@ -224,8 +278,28 @@ export type WorldClientMessage =
   | { type: 'LEAVE_SPACE' }
   | { type: 'MOVE'; pose: { x: number; y: number; rot: number }; atThingId?: number | null }
   | { type: 'OPEN_THING'; thingId: number }
-  /** A book (or a folder inside one) was clicked in the file-explorer modal. */
-  | { type: 'BROWSE_DOCUMENTS_FOLDER'; folderId: number | null }
+  /** One level of a folder, for the folder browser or the folder picker. */
+  | { type: 'BROWSE_FOLDER'; source: FolderSource; folderId: number | null; foldersOnly?: boolean }
+  /**
+   * The "+ Add object" dialog: furniture dropped at (x, y), connected to a
+   * folder or (source omitted) not yet. A cabinet is created with `drawers`
+   * unconnected drawer children (default 3).
+   */
+  | {
+      type: 'CREATE_THING';
+      thingType: FolderFurnitureType;
+      label: string;
+      source?: FolderSource | null;
+      folderId?: number | null;
+      drawers?: number;
+      x: number;
+      y: number;
+    }
+  /** Take a My Things record out of its folder and put it in the room. */
+  | { type: 'PLACE_THING'; recordId: number; x: number; y: number }
+  /** Rename and/or reconnect an object. Omitted fields are kept; `source: null` disconnects. */
+  | { type: 'UPDATE_THING'; thingId: number; label?: string; source?: FolderSource | null; folderId?: number | null }
+  | { type: 'DELETE_THING'; thingId: number }
   /** The graphical client's textarea for a postit/board is not CRUDTable-driven. */
   | { type: 'SET_NOTE'; thingId: number; body: string; color?: string }
   | { type: 'MOVE_THING'; thingId: number; x: number; y: number; rot?: number }
@@ -233,6 +307,8 @@ export type WorldClientMessage =
   | { type: 'PING' };
 
 export type WorldServerMessage =
+  /** Sent once, after the socket authenticates: who this viewer is. */
+  | { type: 'WELCOME'; me: { userId: number; username: string; isAdmin: boolean } }
   /** Full scene. Sent on join and after any structural change. */
   | { type: 'SCENE'; scene: ResolvedScene }
   /** One thing's resolution changed (contents count, service health). */
@@ -241,7 +317,9 @@ export type WorldServerMessage =
   | { type: 'PRESENCE'; spaceKey: string; actors: Presence[] }
   /** Reply to OPEN_THING — the resolved object on its own. */
   | { type: 'THING_OPENED'; thing: ResolvedThing }
-  /** Reply to BROWSE_DOCUMENTS_FOLDER — one level of the file-explorer modal. */
-  | { type: 'DOCUMENTS_FOLDER'; folderId: number | null; breadcrumb: string; entries: DocumentsBrowseEntry[] }
+  /** Reply to BROWSE_FOLDER. `foldersOnly` echoes the request so picker and browser never mix replies. */
+  | { type: 'FOLDER'; source: FolderSource; folderId: number | null; foldersOnly: boolean; entries: FolderEntry[] }
+  /** Reply to DELETE_THING. Other viewers get the change through the next SCENE. */
+  | { type: 'THING_REMOVED'; thingId: number }
   | { type: 'ERROR'; message: string }
   | { type: 'PONG' };

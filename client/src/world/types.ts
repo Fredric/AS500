@@ -37,13 +37,17 @@ export interface ResolvedContents {
   truncated: boolean;
 }
 
-/** One subfolder of a bookshelf's bound folder, rendered as a book. */
-export interface ResolvedBook {
-  id: number;
-  label: string;
+/** The payload of a `type: 'postit'`/`'board'` thing. `null` body = never written. */
+export interface ResolvedModel {
+  recordId: number;
+  name: string;
+  hasMesh: boolean;
+  meshVersion: string | null;
+  meshBytes: number | null;
+  folderId: number | null;
+  folderTrail: Array<{ id: number; name: string }>;
 }
 
-/** The payload of a `type: 'postit'`/`'board'` thing. `null` body = never written. */
 export interface ResolvedNote {
   body: string;
   color: string;
@@ -67,8 +71,10 @@ export interface ResolvedThing {
   reason: string | null;
   contents: ResolvedContents | null;
   service: { status: string; detail: string | null } | null;
-  /** Populated only for `type: 'bookshelf'` things whose binding resolved ok. */
-  books: ResolvedBook[] | null;
+  /** A placed My Things object (`type: 'thing'`) the viewer can read. */
+  model: ResolvedModel | null;
+  /** Which folder a container opens, with its display name. Only when access is `ok`. */
+  folder: { source: FolderSource; folderId: number | null; name: string } | null;
   /** Populated only for `type: 'postit'`/`'board'` things — `null` body means never written. */
   note: ResolvedNote | null;
   /** Populated for `kind: 'door'` bindings whose target space resolved live. */
@@ -106,14 +112,86 @@ export interface Presence {
   since: string;
 }
 
-/** One row in a bookshelf's file-explorer modal — a folder or a file. */
-export interface DocumentsBrowseEntry {
+/** The configs a box, desk or bookshelf can be connected to as a folder. */
+export type FolderSource = 'documents' | 'my_things';
+
+export const FOLDER_SOURCE_LABELS: Record<FolderSource, string> = {
+  documents: 'My Documents',
+  my_things: 'My Things',
+};
+
+/** The furniture types the "+ Add object" dialog can create. */
+export type FolderFurnitureType = 'desk' | 'cabinet' | 'box' | 'bookshelf' | 'crate';
+
+/** Furniture that opens exactly one folder (or none yet). Mirrors the server. */
+export const CONTAINER_TYPES = ['desk', 'drawer', 'box', 'bookshelf', 'crate'];
+
+export function isContainer(thing: ResolvedThing): boolean {
+  return CONTAINER_TYPES.includes(thing.type);
+}
+
+/**
+ * How a container reads in the room: amber documents, green things, dashed
+ * unconnected, locked when the viewer may not open it, `other` when it points
+ * at something that is not a folder (an older terminal-made binding).
+ */
+export type ContainerTone = 'docs' | 'things' | 'unbound' | 'denied' | 'other';
+
+export function containerTone(thing: ResolvedThing): ContainerTone {
+  const b = thing.binding;
+  if (!b || b.kind === 'none') return 'unbound';
+  if (b.kind !== 'crud' || (b.configId !== 'documents' && b.configId !== 'my_things')) return 'other';
+  if (thing.access === 'denied' || thing.access === 'error') return 'denied';
+  return b.configId === 'documents' ? 'docs' : 'things';
+}
+
+export interface Me {
+  userId: number;
+  username: string;
+  isAdmin: boolean;
+}
+
+/** A folder to open in the browser: where it lives, which one, and what to call it. */
+export interface FolderTarget {
+  source: FolderSource;
+  /** `null` = the root of the source. */
+  folderId: number | null;
+  label: string;
+}
+
+/** One row in the folder browser — a subfolder or an item (document / thing). */
+export interface FolderEntry {
   id: number;
-  kind: 'folder' | 'file';
+  kind: 'folder' | 'item';
   name: string;
-  fileType: string;
-  sizeBytes: number | null;
-  modifiedAt: string;
+  icon?: string;
+  /** World-server image path (a My Things sprite); resolve with `worldApiUrl`. */
+  image?: string;
+  tone?: 'ok' | 'busy' | 'warn';
+  detail?: string;
+  folders?: number;
+  items?: number;
+  fileType?: string;
+  sizeBytes?: number | null;
+  modifiedAt?: string;
+  hasMesh?: boolean;
+  meshVersion?: string | null;
+  hasSprite?: boolean;
+  status?: string;
+}
+
+/** The folder a thing is connected to, if it is a folder object. */
+export function folderOf(thing: ResolvedThing): FolderTarget | null {
+  const b = thing.binding;
+  if (!b || b.kind !== 'crud') return null;
+  if (b.configId !== 'documents' && b.configId !== 'my_things') return null;
+  const raw = b.scope?.folderId;
+  const n = raw === null || raw === undefined || raw === '' ? null : Number(raw);
+  return {
+    source: b.configId,
+    folderId: n !== null && Number.isInteger(n) ? n : null,
+    label: thing.label,
+  };
 }
 
 export type WorldClientMessage =
@@ -121,17 +199,32 @@ export type WorldClientMessage =
   | { type: 'LEAVE_SPACE' }
   | { type: 'MOVE'; pose: { x: number; y: number; rot: number }; atThingId?: number | null }
   | { type: 'OPEN_THING'; thingId: number }
-  | { type: 'BROWSE_DOCUMENTS_FOLDER'; folderId: number | null }
+  | { type: 'BROWSE_FOLDER'; source: FolderSource; folderId: number | null; foldersOnly?: boolean }
+  | {
+      type: 'CREATE_THING';
+      thingType: FolderFurnitureType;
+      label: string;
+      source?: FolderSource | null;
+      folderId?: number | null;
+      drawers?: number;
+      x: number;
+      y: number;
+    }
+  | { type: 'PLACE_THING'; recordId: number; x: number; y: number }
+  | { type: 'UPDATE_THING'; thingId: number; label?: string; source?: FolderSource | null; folderId?: number | null }
+  | { type: 'DELETE_THING'; thingId: number }
   | { type: 'SET_NOTE'; thingId: number; body: string; color?: string }
   | { type: 'MOVE_THING'; thingId: number; x: number; y: number; rot?: number }
   | { type: 'REFRESH' }
   | { type: 'PING' };
 
 export type WorldServerMessage =
+  | { type: 'WELCOME'; me: Me }
   | { type: 'SCENE'; scene: ResolvedScene }
   | { type: 'THING_CHANGED'; thing: ResolvedThing }
   | { type: 'PRESENCE'; spaceKey: string; actors: Presence[] }
   | { type: 'THING_OPENED'; thing: ResolvedThing }
-  | { type: 'DOCUMENTS_FOLDER'; folderId: number | null; breadcrumb: string; entries: DocumentsBrowseEntry[] }
+  | { type: 'FOLDER'; source: FolderSource; folderId: number | null; foldersOnly: boolean; entries: FolderEntry[] }
+  | { type: 'THING_REMOVED'; thingId: number }
   | { type: 'ERROR'; message: string }
   | { type: 'PONG' };

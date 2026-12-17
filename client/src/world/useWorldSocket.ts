@@ -12,7 +12,10 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
-  DocumentsBrowseEntry,
+  FolderEntry,
+  FolderFurnitureType,
+  FolderSource,
+  Me,
   Presence,
   ResolvedScene,
   ResolvedThing,
@@ -20,11 +23,12 @@ import type {
   WorldServerMessage,
 } from './types';
 
-/** One resolved level of a bookshelf's file-explorer modal. */
-export interface DocumentsBrowseLevel {
-  folderId: number | null;
-  breadcrumb: string;
-  entries: DocumentsBrowseEntry[];
+/**
+ * Cache key for one folder level. The folder picker asks for folders only and
+ * the browser for everything, so the two never overwrite each other's level.
+ */
+export function folderKey(source: FolderSource, folderId: number | null, foldersOnly: boolean): string {
+  return `${source}:${folderId ?? 'root'}:${foldersOnly ? 'f' : 'a'}`;
 }
 
 const ACCESS_TOKEN_COOKIE = 'as500_access_token';
@@ -65,13 +69,33 @@ export interface WorldConnection {
   scene: ResolvedScene | null;
   actors: Presence[];
   opened: ResolvedThing | null;
-  /** The current level of an open bookshelf modal, or null while none is open. */
-  browse: DocumentsBrowseLevel | null;
+  /** Folder levels received so far, by {@link folderKey}. Re-requested on every visit. */
+  folders: Record<string, FolderEntry[]>;
+  /** Bumped on every ERROR, so a waiting dialog can tell its request failed. */
+  errorSeq: number;
   enterSpace: (spaceKey: string) => void;
   openThing: (thingId: number) => void;
   closeThing: () => void;
-  /** Ask the server to resolve one folder level for the bookshelf modal. */
-  browseFolder: (folderId: number | null) => void;
+  /** Ask the server for one folder level (folder browser / folder picker). */
+  browseFolder: (source: FolderSource, folderId: number | null, foldersOnly?: boolean) => void;
+  /** Who this viewer is, once the socket has authenticated. */
+  me: Me | null;
+  /** Add furniture at (x, y) — its top-left corner — connected to a folder or (no source) not yet. */
+  createThing: (p: {
+    thingType: FolderFurnitureType;
+    label: string;
+    source?: FolderSource | null;
+    folderId?: number | null;
+    drawers?: number;
+    x: number;
+    y: number;
+  }) => void;
+  /** Take a My Things record out of its folder and put it in the room. */
+  placeThing: (recordId: number, x: number, y: number) => void;
+  /** Rename and/or reconnect an object to another folder; `source: null` disconnects. */
+  updateThing: (thingId: number, p: { label?: string; source?: FolderSource | null; folderId?: number | null }) => void;
+  removeThing: (thingId: number) => void;
+  clearError: () => void;
   /** Write a postit/board's text. Not CRUDTable-driven — see server/src/world/index.ts's SET_NOTE case. */
   setNote: (thingId: number, body: string, color?: string) => void;
   move: (pose: { x: number; y: number; rot: number }) => void;
@@ -86,7 +110,9 @@ export function useWorldSocket(initialSpaceKey: string | null, enabled = true): 
   const [scene, setScene] = useState<ResolvedScene | null>(null);
   const [actors, setActors] = useState<Presence[]>([]);
   const [opened, setOpened] = useState<ResolvedThing | null>(null);
-  const [browse, setBrowse] = useState<DocumentsBrowseLevel | null>(null);
+  const [folders, setFolders] = useState<Record<string, FolderEntry[]>>({});
+  const [errorSeq, setErrorSeq] = useState(0);
+  const [me, setMe] = useState<Me | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   // The access-token cookie expires and is renewed behind this page's back (by
@@ -154,6 +180,9 @@ export function useWorldSocket(initialSpaceKey: string | null, enabled = true): 
         }
 
         switch (msg.type) {
+          case 'WELCOME':
+            setMe(msg.me);
+            break;
           case 'SCENE':
             setScene(msg.scene);
             setError(null);
@@ -169,12 +198,30 @@ export function useWorldSocket(initialSpaceKey: string | null, enabled = true): 
             break;
           case 'THING_CHANGED':
             setOpened((prev) => (prev && prev.id === msg.thing.id ? msg.thing : prev));
+            // A just-created object shows up at once rather than on the next
+            // scene rebuild; an existing one is updated in place.
+            setScene((prev) => {
+              if (!prev || prev.space.id !== msg.thing.spaceId) return prev;
+              const changed = msg.thing;
+              if (findThing(prev.things, changed.id)) {
+                return { ...prev, things: replaceThing(prev.things, changed) };
+              }
+              return changed.parentThingId === null ? { ...prev, things: [...prev.things, changed] } : prev;
+            });
             break;
-          case 'DOCUMENTS_FOLDER':
-            setBrowse({ folderId: msg.folderId, breadcrumb: msg.breadcrumb, entries: msg.entries });
+          case 'FOLDER':
+            setFolders((prev) => ({ ...prev, [folderKey(msg.source, msg.folderId, msg.foldersOnly)]: msg.entries }));
             break;
+          case 'THING_REMOVED': {
+            const removedId = msg.thingId;
+            setOpened((prev) => (prev && prev.id === removedId ? null : prev));
+            // Drop it right away; the rebuilt SCENE that follows agrees.
+            setScene((prev) => (prev ? { ...prev, things: withoutThing(prev.things, removedId) } : prev));
+            break;
+          }
           case 'ERROR':
             setError(msg.message);
+            setErrorSeq((n) => n + 1);
             break;
           case 'PONG':
             break;
@@ -216,9 +263,36 @@ export function useWorldSocket(initialSpaceKey: string | null, enabled = true): 
   const openThing = useCallback((thingId: number) => send({ type: 'OPEN_THING', thingId }), [send]);
   const closeThing = useCallback(() => setOpened(null), []);
   const browseFolder = useCallback(
-    (folderId: number | null) => send({ type: 'BROWSE_DOCUMENTS_FOLDER', folderId }),
+    (source: FolderSource, folderId: number | null, foldersOnly = false) =>
+      send({ type: 'BROWSE_FOLDER', source, folderId, foldersOnly }),
     [send],
   );
+  const createThing = useCallback<WorldConnection['createThing']>(
+    (p) => {
+      setError(null);
+      send({ type: 'CREATE_THING', ...p });
+    },
+    [send],
+  );
+  const placeThing = useCallback(
+    (recordId: number, x: number, y: number) => {
+      setError(null);
+      send({ type: 'PLACE_THING', recordId, x, y });
+    },
+    [send],
+  );
+  const updateThing = useCallback<WorldConnection['updateThing']>(
+    (thingId, p) => {
+      setError(null);
+      send({ type: 'UPDATE_THING', thingId, ...p });
+    },
+    [send],
+  );
+  const removeThing = useCallback((thingId: number) => {
+    setError(null);
+    send({ type: 'DELETE_THING', thingId });
+  }, [send]);
+  const clearError = useCallback(() => setError(null), []);
   const setNote = useCallback(
     (thingId: number, body: string, color?: string) => send({ type: 'SET_NOTE', thingId, body, color }),
     [send],
@@ -234,9 +308,22 @@ export function useWorldSocket(initialSpaceKey: string | null, enabled = true): 
   const refresh = useCallback(() => send({ type: 'REFRESH' }), [send]);
 
   return {
-    connected, authed, error, scene, actors, opened, browse,
-    enterSpace, openThing, closeThing, browseFolder, setNote, move, moveThing, refresh,
+    connected, authed, error, scene, actors, opened, folders, errorSeq, me,
+    enterSpace, openThing, closeThing, browseFolder, createThing, placeThing, updateThing, removeThing, clearError,
+    setNote, move, moveThing, refresh,
   };
+}
+
+function replaceThing(things: ResolvedThing[], next: ResolvedThing): ResolvedThing[] {
+  return things.map((t) =>
+    t.id === next.id ? { ...next, children: t.children } : { ...t, children: replaceThing(t.children, next) },
+  );
+}
+
+function withoutThing(things: ResolvedThing[], id: number): ResolvedThing[] {
+  return things
+    .filter((t) => t.id !== id)
+    .map((t) => ({ ...t, children: withoutThing(t.children, id) }));
 }
 
 /** Depth-first lookup through the furniture tree. */

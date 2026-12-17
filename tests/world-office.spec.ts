@@ -1,29 +1,30 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import pkg from 'pg';
 
 const { Pool } = pkg;
 
 /**
- * The Phase 1 acceptance property, from the browser end.
+ * The virtual office from the browser end: one room, two camera views, a
+ * left rail of everything in it and a right-hand panel for the selection.
  *
- * A drawer placed in the office and bound to a CRUDTable config must resolve to
- * that config's real records — the same binding the terminal follows when you
- * press Enter on that row. The protocol-level half of this lives in
- * `server/scripts/world-loop-check.mjs`, which drives the terminal WebSocket
- * directly; this spec covers what that script cannot: the floorplan rendering
- * the same binding for a signed-in user, and RBAC refusing it for another.
+ * The room itself is a WebGL canvas, so these tests drive the rail and the
+ * panel — the same selection the canvas shares. The protocol-level half lives
+ * in `server/scripts/world-loop-check.mjs`, which drives the terminal
+ * WebSocket directly.
  */
 
 const SPACE_KEY = 'e2e_office';
 const SPACE_KEY_2 = 'e2e_office_annex';
 const CONN = process.env.DATABASE_URL || 'postgresql://as500:as500@localhost:5433/as500';
 
-/** Root of the bookshelf test tree — E2E Books / Fiction / Sci-Fi, plus a loose file. */
-const BOOKSHELF_ROOT_FOLDER = 'E2E Books Root';
-const BOOKSHELF_SUBFOLDER_A = 'E2E Fiction';
-const BOOKSHELF_SUBFOLDER_B = 'E2E Nonfiction';
-const BOOKSHELF_NESTED_FOLDER = 'E2E Sci-Fi';
-const BOOKSHELF_NESTED_FILE = 'E2E-NESTED-DOC.pdf';
+const OFFICE_FOLDER = 'E2E Office Folder';
+const OFFICE_DOC = 'E2E-OFFICE-DOC.pdf';
+/** A box's folder tree — Root / Fiction / Sci-Fi / one file, plus Nonfiction. */
+const ROOT_FOLDER = 'E2E Books Root';
+const SUBFOLDER_A = 'E2E Fiction';
+const SUBFOLDER_B = 'E2E Nonfiction';
+const NESTED_FOLDER = 'E2E Sci-Fi';
+const NESTED_FILE = 'E2E-NESTED-DOC.pdf';
 
 async function seedOffice(): Promise<void> {
   const pool = new Pool({ connectionString: CONN });
@@ -37,77 +38,80 @@ async function seedOffice(): Promise<void> {
     await cleanOffice(pool);
 
     const { rows: [folder] } = await pool.query(
-      `INSERT INTO document_folders (user_id, name) VALUES ($1, 'E2E Office Folder') RETURNING id`,
-      [user.id],
+      `INSERT INTO document_folders (user_id, name) VALUES ($1, $2) RETURNING id`,
+      [user.id, OFFICE_FOLDER],
     );
     await pool.query(
       `INSERT INTO document_items
          (user_id, folder_id, name, file_type, storage_path, original_filename, size_bytes, ingest_status)
-       VALUES ($1, $2, 'E2E-OFFICE-DOC.pdf', 'pdf', 'storage/e2e/doc.pdf', 'doc.pdf', 1234, 'ready')`,
-      [user.id, folder.id],
+       VALUES ($1, $2, $3, 'pdf', 'storage/e2e/doc.pdf', 'doc.pdf', 1234, 'ready')`,
+      [user.id, folder.id, OFFICE_DOC],
+    );
+
+    const { rows: [root] } = await pool.query(
+      `INSERT INTO document_folders (user_id, name) VALUES ($1, $2) RETURNING id`,
+      [user.id, ROOT_FOLDER],
+    );
+    const { rows: [fiction] } = await pool.query(
+      `INSERT INTO document_folders (user_id, parent_id, name) VALUES ($1, $2, $3) RETURNING id`,
+      [user.id, root.id, SUBFOLDER_A],
+    );
+    await pool.query(
+      `INSERT INTO document_folders (user_id, parent_id, name) VALUES ($1, $2, $3)`,
+      [user.id, root.id, SUBFOLDER_B],
+    );
+    const { rows: [scifi] } = await pool.query(
+      `INSERT INTO document_folders (user_id, parent_id, name) VALUES ($1, $2, $3) RETURNING id`,
+      [user.id, fiction.id, NESTED_FOLDER],
+    );
+    await pool.query(
+      `INSERT INTO document_items
+         (user_id, folder_id, name, file_type, storage_path, original_filename, size_bytes, ingest_status)
+       VALUES ($1, $2, $3, 'pdf', 'storage/e2e/nested.pdf', 'nested.pdf', 999, 'ready')`,
+      [user.id, scifi.id, NESTED_FILE],
     );
 
     const { rows: [space] } = await pool.query(
       `INSERT INTO world_spaces (key, name, kind, owner_user_id) VALUES ($1, 'E2E Office', 'office', $2) RETURNING id`,
       [SPACE_KEY, user.id],
     );
-    const { rows: [desk] } = await pool.query(
+
+    // A cabinet whose one drawer is bound to a folder.
+    const { rows: [cabinet] } = await pool.query(
       `INSERT INTO world_things (space_id, type, label, zone, owner_user_id, binding)
-       VALUES ($1, 'desk', 'E2E Desk', 'north_east', $2, '{"kind":"none"}'::jsonb) RETURNING id`,
+       VALUES ($1, 'cabinet', 'E2E Cabinet', 'north_east', $2, '{"kind":"none"}'::jsonb) RETURNING id`,
       [space.id, user.id],
     );
     await pool.query(
       `INSERT INTO world_things (space_id, parent_thing_id, type, label, slot, owner_user_id, binding)
        VALUES ($1, $2, 'drawer', 'E2E Drawer', 'drawer_1', $3, $4::jsonb)`,
-      [space.id, desk.id, user.id,
+      [space.id, cabinet.id, user.id,
        JSON.stringify({ kind: 'crud', configId: 'documents', scope: { folderId: folder.id } })],
     );
 
-    // A bookshelf's own folder tree: root → {Fiction, Nonfiction}, and
-    // Fiction → Sci-Fi → one file, proving navigation to arbitrary depth.
-    const { rows: [root] } = await pool.query(
-      `INSERT INTO document_folders (user_id, name) VALUES ($1, $2) RETURNING id`,
-      [user.id, BOOKSHELF_ROOT_FOLDER],
-    );
-    const { rows: [fiction] } = await pool.query(
-      `INSERT INTO document_folders (user_id, parent_id, name) VALUES ($1, $2, $3) RETURNING id`,
-      [user.id, root.id, BOOKSHELF_SUBFOLDER_A],
-    );
+    // A box on a folder tree, for browsing to depth.
     await pool.query(
-      `INSERT INTO document_folders (user_id, parent_id, name) VALUES ($1, $2, $3)`,
-      [user.id, root.id, BOOKSHELF_SUBFOLDER_B],
-    );
-    const { rows: [scifi] } = await pool.query(
-      `INSERT INTO document_folders (user_id, parent_id, name) VALUES ($1, $2, $3) RETURNING id`,
-      [user.id, fiction.id, BOOKSHELF_NESTED_FOLDER],
-    );
-    await pool.query(
-      `INSERT INTO document_items
-         (user_id, folder_id, name, file_type, storage_path, original_filename, size_bytes, ingest_status)
-       VALUES ($1, $2, $3, 'pdf', 'storage/e2e/nested.pdf', 'nested.pdf', 999, 'ready')`,
-      [user.id, scifi.id, BOOKSHELF_NESTED_FILE],
-    );
-
-    const { rows: [bookshelf] } = await pool.query(
       `INSERT INTO world_things (space_id, type, label, zone, owner_user_id, binding)
-       VALUES ($1, 'bookshelf', 'E2E Bookshelf', 'south', $2, $3::jsonb) RETURNING id`,
+       VALUES ($1, 'box', 'E2E Box', 'south', $2, $3::jsonb)`,
       [space.id, user.id,
        JSON.stringify({ kind: 'crud', configId: 'documents', scope: { folderId: root.id } })],
     );
-    // Kept for the "server refuses a non-documents bookshelf" case below.
-    void bookshelf;
 
-    // A postit — Phase 2's "objects that own data" class. Seeded with no
-    // world_notes row at all, proving the empty state, not pre-written text.
+    // An unconnected crate.
+    await pool.query(
+      `INSERT INTO world_things (space_id, type, label, zone, owner_user_id, binding)
+       VALUES ($1, 'crate', 'E2E Crate', 'south_west', $2, '{"kind":"none"}'::jsonb)`,
+      [space.id, user.id],
+    );
+
+    // A postit with no world_notes row at all — the empty state.
     await pool.query(
       `INSERT INTO world_things (space_id, type, label, zone, owner_user_id, binding)
        VALUES ($1, 'postit', 'E2E Postit', 'south', $2, '{"kind":"none"}'::jsonb)`,
       [space.id, user.id],
     );
 
-    // A second space, and a door in the first bound to it — Phase 5. The
-    // binding caches spaceId/spaceName (composeBinding, worldService.ts) as
-    // well as spaceKey, exactly as a real placement would.
+    // A second space, and a door to it.
     const { rows: [annex] } = await pool.query(
       `INSERT INTO world_spaces (key, name, kind, owner_user_id) VALUES ($1, 'E2E Annex', 'office', $2) RETURNING id`,
       [SPACE_KEY_2, user.id],
@@ -133,20 +137,19 @@ async function cleanOffice(pool?: InstanceType<typeof Pool>): Promise<void> {
   try {
     // world_things cascades from world_spaces; document_items cascade from
     // their folder via FK. document_folders.parent_id is a plain column with
-    // no FK (documentService walks it recursively at the app layer instead —
-    // see deleteFolderRecursive), so every folder level must be named here.
+    // no FK, so every folder level must be named here.
     await p.query(`DELETE FROM world_spaces WHERE key = ANY($1::text[])`, [[SPACE_KEY, SPACE_KEY_2]]);
     await p.query(
       `DELETE FROM document_folders WHERE name = ANY($1::text[])`,
-      [['E2E Office Folder', BOOKSHELF_ROOT_FOLDER, BOOKSHELF_SUBFOLDER_A, BOOKSHELF_SUBFOLDER_B, BOOKSHELF_NESTED_FOLDER]],
+      [[OFFICE_FOLDER, ROOT_FOLDER, SUBFOLDER_A, SUBFOLDER_B, NESTED_FOLDER]],
     );
   } finally {
     if (own) await p.end();
   }
 }
 
-/** Sign in to the terminal — the office reuses that session's access token. */
-async function signIn(page: import('@playwright/test').Page, user: string, pass: string): Promise<void> {
+/** Sign in at the login gate, then open the test space. */
+async function openOffice(page: Page, user: string, pass: string): Promise<void> {
   await page.goto('http://localhost:5173', { waitUntil: 'domcontentloaded' });
   await page.locator('text=● Connected').waitFor({ state: 'visible', timeout: 15000 });
 
@@ -157,113 +160,101 @@ async function signIn(page: import('@playwright/test').Page, user: string, pass:
   const password = page.locator('input[type="password"]');
   await password.fill(pass);
   await password.press('Enter');
+  await page.locator('.topbar').waitFor({ state: 'visible', timeout: 15000 });
 
-  await page.locator('text=MAIN MENU').waitFor({ state: 'visible', timeout: 15000 });
+  await page.goto(`http://localhost:5173/office?space=${SPACE_KEY}`, { waitUntil: 'domcontentloaded' });
+  await expect(page.locator('.space-pick select')).toHaveValue(SPACE_KEY, { timeout: 15000 });
 }
 
-test.describe('Virtual office floorplan', () => {
+function railRow(page: Page, name: string) {
+  return page.locator('.rail-row', { has: page.locator('.rail-row__name', { hasText: name }) });
+}
+
+test.describe('Virtual office — containers open folders', () => {
   test.beforeAll(async () => { await seedOffice(); });
   test.afterAll(async () => { await cleanOffice(); });
 
-  test('a bound drawer resolves to the real records it names', async ({ page }) => {
-    await signIn(page, 'FREDRIC', 'fredric');
+  test('a drawer resolves to the real records of the folder it is bound to', async ({ page }) => {
+    await openOffice(page, 'FREDRIC', 'fredric');
 
-    await page.goto(`http://localhost:5173/office?space=${SPACE_KEY}`, { waitUntil: 'domcontentloaded' });
+    // The rail lists the cabinet with its drawer, labelled by the folder.
+    await expect(railRow(page, 'E2E Cabinet')).toBeVisible({ timeout: 15000 });
+    const drawer = railRow(page, 'E2E Drawer');
+    await expect(drawer).toContainText(OFFICE_FOLDER);
+    await drawer.click();
 
-    // The desk is placed furniture; the drawer is inside it.
-    const desk = page.locator('.thing', { hasText: 'E2E Desk' });
-    await expect(desk).toBeVisible({ timeout: 15000 });
-    await desk.click();
+    // The panel names the drawer's place and the folder, and lists its file.
+    await expect(page.locator('.side .eyebrow').first()).toHaveText(/DRAWER 1 OF 1 · E2E CABINET/);
+    await expect(page.locator('.side .panel-title')).toHaveText(OFFICE_FOLDER);
+    await expect(page.locator('.chip--docs')).toBeVisible();
+    await expect(page.locator('.doc-row__name')).toHaveText([OFFICE_DOC]);
+  });
 
-    await expect(page.locator('.panel__head h2')).toHaveText('E2E Desk');
-    const child = page.locator('.children button', { hasText: 'E2E Drawer' });
-    await expect(child).toBeVisible();
-    await child.click();
+  test('selecting the cabinet opens its drawer', async ({ page }) => {
+    await openOffice(page, 'FREDRIC', 'fredric');
+    await railRow(page, 'E2E Cabinet').click();
+    await expect(page.locator('.side .panel-title')).toHaveText(OFFICE_FOLDER);
+    await expect(page.locator('.drawer-tab')).toHaveCount(1);
+  });
 
-    // The binding is shown verbatim, and it resolves to the real document.
-    await expect(page.locator('.panel__head h2')).toHaveText('E2E Drawer');
-    await expect(page.locator('.panel__meta dd').first()).toContainText('config "documents"');
-    await expect(page.locator('.access')).toHaveText(/ok/);
-    await expect(page.locator('.contents li')).toHaveText(['E2E-OFFICE-DOC.pdf']);
+  test('a box browses its folder tree to any depth, and back up', async ({ page }) => {
+    await openOffice(page, 'FREDRIC', 'fredric');
+    await railRow(page, 'E2E Box').click();
+
+    const folders = page.locator('.folder-row__name');
+    await expect(folders).toHaveText([SUBFOLDER_A, SUBFOLDER_B]);
+
+    await page.locator('.folder-row', { hasText: SUBFOLDER_A }).click();
+    await page.locator('.folder-row', { hasText: NESTED_FOLDER }).click();
+    await expect(page.locator('.crumb--current')).toHaveText(NESTED_FOLDER);
+    await expect(page.locator('.doc-row__name')).toHaveText([NESTED_FILE]);
+
+    // Up one folder, then the root crumb.
+    await page.locator('.browser__path button[aria-label="Up one folder"]').click();
+    await expect(page.locator('.crumb--current')).toHaveText(SUBFOLDER_A);
+    await page.locator('.crumb').first().click();
+    await expect(folders).toHaveText([SUBFOLDER_A, SUBFOLDER_B]);
+  });
+
+  test('a box remembers the last folder it was opened at', async ({ page }) => {
+    await openOffice(page, 'FREDRIC', 'fredric');
+    await railRow(page, 'E2E Box').click();
+    await page.locator('.folder-row', { hasText: SUBFOLDER_A }).click();
+    await expect(page.locator('.crumb--current')).toHaveText(SUBFOLDER_A);
+
+    await railRow(page, 'E2E Crate').click();
+    await railRow(page, 'E2E Box').click();
+    await expect(page.locator('.crumb--current')).toHaveText(SUBFOLDER_A);
   });
 
   test('another user sees the furniture but is refused its contents', async ({ page }) => {
-    await signIn(page, 'KALLE', 'password');
-    await page.goto(`http://localhost:5173/office?space=${SPACE_KEY}`, { waitUntil: 'domcontentloaded' });
+    await openOffice(page, 'KALLE', 'password');
 
-    const desk = page.locator('.thing', { hasText: 'E2E Desk' });
-    await expect(desk).toBeVisible({ timeout: 15000 });
-    await desk.click();
-    await page.locator('.children button', { hasText: 'E2E Drawer' }).click();
-
-    // Visible, named, and closed: the object is never hidden, only refused —
+    // Visible, named and closed: the object is never hidden, only refused —
     // otherwise the room's furniture would change depending on who is looking.
-    await expect(page.locator('.panel__head h2')).toHaveText('E2E Drawer');
-    await expect(page.locator('.access')).toHaveText(/denied/);
-    await expect(page.locator('.contents li')).toHaveCount(0);
-  });
-});
-
-test.describe('Bookshelf — browsing subfolders as books', () => {
-  test.beforeAll(async () => { await seedOffice(); });
-  test.afterAll(async () => { await cleanOffice(); });
-
-  test('books render as clickable spines and the modal browses to arbitrary depth', async ({ page }) => {
-    await signIn(page, 'FREDRIC', 'fredric');
-    await page.goto(`http://localhost:5173/office?space=${SPACE_KEY}`, { waitUntil: 'domcontentloaded' });
-
-    const shelf = page.locator('.thing', { hasText: 'E2E Bookshelf' });
-    await expect(shelf).toBeVisible({ timeout: 15000 });
-
-    // Two subfolders (Fiction, Nonfiction) → two spines, drawn directly on
-    // the shape, each with the folder name as its tooltip.
-    const spines = shelf.locator('.book-spine:not(.book-spine--overflow)');
-    await expect(spines).toHaveCount(2);
-    await expect(spines.nth(0).locator('title')).toHaveText([BOOKSHELF_SUBFOLDER_A, BOOKSHELF_SUBFOLDER_B].sort()[0]);
-
-    // Clicking a spine opens the modal directly — no side-panel step.
-    await expect(page.locator('.panel')).toHaveCount(0);
-    await spines.first().click();
-    await expect(page.locator('.modal')).toBeVisible();
-    await expect(page.locator('.modal__breadcrumb')).toHaveText(/E2E Fiction|E2E Nonfiction/);
-
-    // Whichever subfolder that spine was, descend to the nested folder and
-    // then check the file inside it — proves depth beyond one level.
-    const folderRow = page.locator('.modal__row--folder');
-    if (await folderRow.count() > 0) {
-      await folderRow.first().click();
-      await expect(page.locator('.modal__breadcrumb')).toContainText(BOOKSHELF_NESTED_FOLDER);
-      await expect(page.locator('.modal__row--file')).toContainText(BOOKSHELF_NESTED_FILE);
-
-      // The root crumb returns to the top level, not the shelf or My Documents.
-      await page.locator('.modal__crumb').first().click();
-      await expect(page.locator('.modal__row--folder')).toHaveCount(1);
-    }
-
-    await page.keyboard.press('Escape');
-    await expect(page.locator('.modal')).toHaveCount(0);
+    const drawer = railRow(page, 'E2E Drawer');
+    await expect(drawer).toBeVisible({ timeout: 15000 });
+    await expect(drawer).not.toContainText(OFFICE_FOLDER);
+    await drawer.click();
+    await expect(page.locator('.side .panel-title')).toHaveText('E2E Drawer');
+    await expect(page.locator('.chip--locked')).toBeVisible();
+    await expect(page.locator('.doc-row')).toHaveCount(0);
   });
 
-  test('the side panel lists the same books as a complete fallback', async ({ page }) => {
-    await signIn(page, 'FREDRIC', 'fredric');
-    await page.goto(`http://localhost:5173/office?space=${SPACE_KEY}`, { waitUntil: 'domcontentloaded' });
+  test('an unconnected crate is connected to a folder from the panel', async ({ page }) => {
+    await openOffice(page, 'FREDRIC', 'fredric');
+    const crate = railRow(page, 'E2E Crate');
+    await crate.click();
 
-    const shelf = page.locator('.thing', { hasText: 'E2E Bookshelf' });
-    await expect(shelf).toBeVisible({ timeout: 15000 });
-    // Click the shape itself, not a spine, to reach the ordinary side panel.
-    await shelf.locator('rect').first().click({ position: { x: 5, y: 5 } });
+    await expect(page.locator('.connect')).toBeVisible();
+    await page.locator('.source-card', { hasText: 'Documents' }).click();
+    await page.locator('.connect-row', { hasText: ROOT_FOLDER }).locator('.connect-row__go').click();
 
-    await expect(page.locator('.panel__head h2')).toHaveText('E2E Bookshelf');
-    const bookRows = page.locator('.panel__section .children .children__label');
-    await expect(bookRows).toHaveCount(2);
-    await expect(bookRows).toContainText([BOOKSHELF_SUBFOLDER_A, BOOKSHELF_SUBFOLDER_B]);
-
-    // A panel book row opens the identical modal as a spine click does.
-    await page.locator('.panel .children button', { hasText: BOOKSHELF_SUBFOLDER_A }).click();
-    await expect(page.locator('.modal__breadcrumb')).toHaveText(BOOKSHELF_SUBFOLDER_A);
+    await expect(crate).toContainText(ROOT_FOLDER, { timeout: 10000 });
+    await expect(page.locator('.folder-row__name')).toHaveText([SUBFOLDER_A, SUBFOLDER_B]);
   });
 
-  test('the server refuses a bookshelf bound to anything but documents', async () => {
+  test('the server refuses a container bound to anything but a folder source', async () => {
     const tokenRes = await fetch('http://localhost:3002/api/auth/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -279,76 +270,55 @@ test.describe('Bookshelf — browsing subfolders as books', () => {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        label: 'E2E Bad Bookshelf', type: 'bookshelf', zone: 'south',
+        label: 'E2E Bad Box', type: 'box', zone: 'south',
         bindingKind: 'crud', bindingTarget: 'motorcycles',
       }),
     });
 
     expect(createRes.status).toBe(400);
     const body = await createRes.json();
-    expect(body.error.fields[0].message).toContain("must bind to 'documents'");
+    expect(body.error.fields[0].message).toContain('opens a folder');
   });
 });
 
-test.describe('Notes — postits/boards own their own text', () => {
+test.describe('Virtual office — other objects', () => {
   test.beforeAll(async () => { await seedOffice(); });
   test.afterAll(async () => { await cleanOffice(); });
 
-  test('starts empty, is editable from the panel, and persists across a reload', async ({ page }) => {
-    await signIn(page, 'FREDRIC', 'fredric');
-    await page.goto(`http://localhost:5173/office?space=${SPACE_KEY}`, { waitUntil: 'domcontentloaded' });
+  test('a postit starts empty, is editable from the panel, and persists across a reload', async ({ page }) => {
+    await openOffice(page, 'FREDRIC', 'fredric');
+    await railRow(page, 'E2E Postit').click();
 
-    const postit = page.locator('.thing', { hasText: 'E2E Postit' });
-    await expect(postit).toBeVisible({ timeout: 15000 });
-    // Never written yet — the resolver returns access:'ok', note:null, not an
-    // error — so the tile still renders a (truncated, room-unit-sized) label
-    // rather than a blank or broken shape.
-    await expect(postit.locator('.thing__note-body')).toBeVisible();
-
-    await postit.locator('rect').first().click({ position: { x: 5, y: 5 } });
-    await expect(page.locator('.panel__head h2')).toHaveText('E2E Postit');
-    // The exact, untruncated state — the floorplan tile's text is fit() to a
-    // 1x1 room unit and not meant to be asserted on character-for-character.
-    await expect(page.locator('.note-editor__body')).toHaveValue('');
-
-    const body = page.locator('.note-editor__body');
+    const body = page.locator('.note-editor');
+    await expect(body).toHaveValue('');
     await body.fill('Hello from Playwright');
-    await page.locator('.note-editor__row button', { hasText: 'Save' }).click();
-
-    // The write's own THING_CHANGED reply updates the panel immediately.
+    await page.locator('.side .btn--go', { hasText: 'Save' }).click();
     await expect(body).toHaveValue('Hello from Playwright');
 
-    // Reload and reopen the panel — proves the note round-tripped through
-    // Postgres, not just local component state.
     await page.reload({ waitUntil: 'domcontentloaded' });
-    const reopened = page.locator('.thing', { hasText: 'E2E Postit' });
-    await expect(reopened).toBeVisible({ timeout: 15000 });
-    await reopened.locator('rect').first().click({ position: { x: 5, y: 5 } });
-    await expect(page.locator('.note-editor__body')).toHaveValue('Hello from Playwright', { timeout: 10000 });
+    await railRow(page, 'E2E Postit').click({ timeout: 15000 });
+    await expect(page.locator('.note-editor')).toHaveValue('Hello from Playwright', { timeout: 10000 });
   });
-});
 
-test.describe('Doors — walking between spaces', () => {
-  test.beforeAll(async () => { await seedOffice(); });
-  test.afterAll(async () => { await cleanOffice(); });
+  test('going through a door switches spaces and shows the target\'s own objects', async ({ page }) => {
+    await openOffice(page, 'FREDRIC', 'fredric');
+    await railRow(page, 'E2E Door').click();
+    await page.locator('.side button', { hasText: 'Go through' }).click();
 
-  test('clicking a door switches spaces and shows the target\'s own objects', async ({ page }) => {
-    await signIn(page, 'FREDRIC', 'fredric');
-    await page.goto(`http://localhost:5173/office?space=${SPACE_KEY}`, { waitUntil: 'domcontentloaded' });
+    await expect(page.locator('.space-pick select')).toHaveValue(SPACE_KEY_2, { timeout: 15000 });
+    await expect(railRow(page, 'E2E Annex Desk')).toBeVisible({ timeout: 15000 });
+    await expect(railRow(page, 'E2E Door')).toHaveCount(0);
+  });
 
-    const door = page.locator('.thing', { hasText: 'E2E Door' });
-    await expect(door).toBeVisible({ timeout: 15000 });
-    await expect(door).toHaveClass(/thing--door/);
-
-    // The primary interaction is walking through directly — no panel step,
-    // same "primary interaction lives on the shape" pattern as book spines.
-    await expect(page.locator('.panel')).toHaveCount(0);
-    await door.locator('rect').first().click({ position: { x: 5, y: 5 } });
-
-    // Landed in the target space, showing ITS objects (the annex desk),
-    // not the room the door was standing in.
-    await expect(page.locator('.topbar__space select')).toHaveValue(SPACE_KEY_2, { timeout: 15000 });
-    await expect(page.locator('.thing', { hasText: 'E2E Annex Desk' })).toBeVisible({ timeout: 15000 });
-    await expect(page.locator('.thing', { hasText: 'E2E Door' })).toHaveCount(0);
+  test('the room switches between the 3D and plan views', async ({ page }) => {
+    await openOffice(page, 'FREDRIC', 'fredric');
+    const plan = page.locator('.seg__opt', { hasText: 'PLAN' });
+    await plan.click();
+    await expect(plan).toHaveAttribute('aria-pressed', 'true');
+    // Arranging lives only in the plan view.
+    await expect(page.locator('.tb--text', { hasText: 'Arrange' })).toBeVisible();
+    await page.locator('.seg__opt', { hasText: '3D' }).click();
+    await expect(page.locator('.tb--text', { hasText: 'Arrange' })).toHaveCount(0);
+    await expect(page.locator('button[aria-label="Orbit left"]')).toBeVisible();
   });
 });

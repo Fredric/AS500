@@ -14,7 +14,8 @@ import { db } from '../../core/db/index.js';
 import { McpToolError } from '../../core/mcp/errors.js';
 import { worldSpaces, worldThings } from '../db/schema.js';
 import {
-  BOOKSHELF_CONFIG_ID,
+  CONTAINER_TYPES,
+  FOLDER_SOURCES,
   THING_BINDING_KINDS,
   THING_TYPES,
   type ThingBinding,
@@ -235,19 +236,38 @@ export function validateBinding(f: BindingFields): string | null {
 }
 
 /**
- * A `type: 'bookshelf'` object shows one book per subfolder of a My Documents
- * folder, so it may only be bound to that config. Returns an error message,
- * same convention as {@link validateBinding}, so it can back both a form
- * validator and the create/update service call.
+ * A container (desk, drawer, box, bookshelf, crate) opens exactly one folder —
+ * My Documents or My Things — or is not connected yet. Same convention as
+ * {@link validateBinding}: an error message, not a throw, so it backs both a
+ * form validator and the create/update service call.
+ *
+ * Applies on write only: rows written before this rule (a `box` bound to
+ * another list from the terminal) keep resolving as they are.
  */
-export function validateShelfBinding(
+export function validateContainerBinding(
   type: string,
   bindingKind: string,
   bindingTarget: string,
 ): string | null {
-  if (type !== 'bookshelf') return null;
-  if (bindingKind !== 'crud' || bindingTarget.trim() !== BOOKSHELF_CONFIG_ID) {
-    return `A bookshelf must bind to '${BOOKSHELF_CONFIG_ID}' — set Shows=crud, Source=${BOOKSHELF_CONFIG_ID}`;
+  if (!(CONTAINER_TYPES as readonly string[]).includes(type)) return null;
+  const kind = (bindingKind || 'none').trim();
+  if (kind === 'none') return null;
+  if (kind === 'crud' && (FOLDER_SOURCES as readonly string[]).includes(bindingTarget.trim())) return null;
+  return `A ${type} opens a folder — set Shows=crud, Source=${FOLDER_SOURCES.join(' or ')} (or Shows=none)`;
+}
+
+/**
+ * A `type: 'thing'` object is a My Things record placed in the room, so it may
+ * only carry a record binding to `my_things`.
+ */
+export function validatePlacedThingBinding(
+  type: string,
+  bindingKind: string,
+  bindingTarget: string,
+): string | null {
+  if (type !== 'thing') return null;
+  if (bindingKind !== 'record' || bindingTarget.trim() !== 'my_things') {
+    return 'A thing must bind to one My Things record — set Shows=record, Source=my_things';
   }
   return null;
 }
@@ -256,7 +276,7 @@ export function validateShelfBinding(
  * A `type: 'postit'`/`'board'` thing owns its own payload (Phase 2 — see
  * `notes.ts`) rather than binding to a config: its scope is its own thing id,
  * which doesn't exist yet at placement time, so no binding kind fits. Same
- * convention as {@link validateShelfBinding}: an error message, not a throw,
+ * convention as {@link validateContainerBinding}: an error message, not a throw,
  * so it backs both a form validator and the create/update service call.
  */
 export function validateNoteBinding(type: string, bindingKind: string): string | null {
@@ -272,7 +292,7 @@ export function validateNoteBinding(type: string, bindingKind: string): string |
  * carry a `door` binding — and, unlike bookshelf/note, the constraint runs
  * the other way too: a `door` binding only makes sense on a door-typed
  * object (nothing else knows to walk through it). Same convention as
- * {@link validateShelfBinding}.
+ * {@link validateContainerBinding}.
  */
 export function validateDoorBinding(type: string, bindingKind: string): string | null {
   if (type === 'door' && bindingKind !== 'door') {
@@ -538,6 +558,51 @@ export async function setThingPosition(p: { id: number; x: number; y: number; ro
   return toThingRow(row);
 }
 
+/**
+ * Rename an object and/or reconnect it to a folder, keeping everything else
+ * (type, position, rotation, zone, slot) as it is. Used by the office's own
+ * panel; the terminal's form keeps going through {@link updateThing}.
+ *
+ * The folder binding goes through {@link composeBinding} and the same
+ * per-type checks as every other write, so the office cannot store a binding
+ * the terminal would refuse.
+ */
+export async function updateThingLabelOrFolder(p: {
+  id: number;
+  label?: string;
+  /** A folder to connect to; `null` disconnects (containers only). */
+  folder?: { source: string; folderId: number | null } | null;
+}): Promise<WorldThingRow> {
+  const current = await getThing(p.id);
+  if (!current) throw new Error('Object not found');
+
+  const set: Partial<typeof worldThings.$inferInsert> = { updated_at: new Date() };
+  if (p.label !== undefined) set.label = requireText(p.label, 'Name');
+
+  if (p.folder === null) {
+    if (!(CONTAINER_TYPES as readonly string[]).includes(current.type)) {
+      throw new Error('Only a container can be disconnected');
+    }
+    set.binding = { kind: 'none' };
+  } else if (p.folder) {
+    const fields: BindingFields = {
+      bindingKind: 'crud',
+      bindingTarget: p.folder.source,
+      bindingScope: p.folder.folderId == null ? '' : `folderId=${p.folder.folderId}`,
+    };
+    const problem =
+      validateBinding(fields) ??
+      validateContainerBinding(current.type, 'crud', p.folder.source) ??
+      validateNoteBinding(current.type, 'crud') ??
+      validateDoorBinding(current.type, 'crud');
+    if (problem) throw new Error(problem);
+    set.binding = await composeBinding(fields);
+  }
+
+  const [row] = await db.update(worldThings).set(set).where(eq(worldThings.id, p.id)).returning();
+  return toThingRow(row);
+}
+
 export async function deleteThing(p: { id: number }): Promise<void> {
   // Children would be orphaned rather than cascade-deleted (parent_thing_id is a
   // plain column, matching document_folders.parent_id), so refuse explicitly
@@ -562,8 +627,10 @@ async function buildThingValues(p: ThingWriteParams) {
 
   const binding = await composeBinding(p);
 
-  const shelfProblem = validateShelfBinding(type, p.bindingKind || 'none', p.bindingTarget ?? '');
-  if (shelfProblem) throw new Error(shelfProblem);
+  const containerProblem =
+    validateContainerBinding(type, p.bindingKind || 'none', p.bindingTarget ?? '') ??
+    validatePlacedThingBinding(type, p.bindingKind || 'none', p.bindingTarget ?? '');
+  if (containerProblem) throw new Error(containerProblem);
 
   const noteProblem = validateNoteBinding(type, p.bindingKind || 'none');
   if (noteProblem) throw new Error(noteProblem);
