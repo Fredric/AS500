@@ -17,6 +17,9 @@ jobs:
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           script: |
+            # Stop at the first failing step so a failed pull or build fails the job
+            # instead of restarting the old image and reporting success.
+            set -e
             # Pull latest AS500 code and rebuild app.
             # as500-docs is deployed separately from the as500-docs repo/action.
             cd /var/www/AS500
