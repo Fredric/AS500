@@ -1,3 +1,12 @@
+# Local development: the whole AS500 stack in one Compose project ("as500"),
+# started with one button in Docker Desktop or `docker compose up -d`.
+# as500-docs and as500-agent are sibling checkouts (../as500-docs,
+# ../as500-agent); their dev Compose files are included here so they share
+# this project's network and Postgres. Ollama and vLLM stay on the host.
+include:
+  - ../as500-docs/docker-compose.yml
+  - ../as500-agent/docker-compose.yml
+
 services:
   postgres:
     image: pgvector/pgvector:pg16
@@ -23,9 +32,6 @@ services:
       # Ingest monitor: read container status and stream logs via the Docker
       # Engine API. Without this the dashboard falls back to HTTP-only probes.
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      # Ingest monitor: as500-agent runs natively on the host and redirects its
-      # stderr to a file, so the log dir is mounted read-only to surface it.
-      - ../as500-agent:/host/as500-agent:ro
       # Ingest monitor: as500-images also runs on the host and appends worker.log.
       - ../as500-images:/host/as500-images:ro
       # Ingest monitor: the document inspector renders the page images Docling
@@ -48,8 +54,7 @@ services:
       # route requires a valid AS500 access token, unlike the ingest monitor.
       - "3006:3006"
     extra_hosts:
-      # Ingest monitor probes Ollama, vLLM and as500-agent, all of which run
-      # natively on the host rather than in this Compose project.
+      # Ingest monitor probes Ollama and vLLM, which run natively on the host.
       - "host.docker.internal:host-gateway"
     depends_on:
       postgres:
@@ -59,9 +64,11 @@ services:
       # Ingest monitor probe targets (host-native services).
       OLLAMA_BASE_URL: http://host.docker.internal:11434
       VLM_API_URL: http://host.docker.internal:8000/v1
-      # as500-docs ingest API — triggers Docling pipeline when a PDF/image is uploaded.
-      # Uses host.docker.internal because as500-docs is on a separate Docker network.
-      DOCS_API_URL: http://host.docker.internal:8080
+      # as500-docs ingest API (included above) — triggers the Docling pipeline
+      # when a PDF/image is uploaded.
+      DOCS_API_URL: http://docs-api:8080
+      # as500-agent (included above). Overrides AI_AGENT_BASE_URL in .env.local.
+      AI_AGENT_BASE_URL: http://agent:8010/v1
       # Stable JWT secret so MCP access tokens survive `docker-compose restart`.
       # In dev this is fine committed; override in prod via env / secret manager.
       AS500_MCP_JWT_SECRET: dev-secret-do-not-use-in-prod-at-least-32-chars

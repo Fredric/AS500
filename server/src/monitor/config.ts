@@ -46,12 +46,6 @@ export const AGENT_MODEL = env('AI_AGENT_MODEL', 'as500-agent');
 export const DOCKER_SOCKET = env('MONITOR_DOCKER_SOCKET', '/var/run/docker.sock');
 
 /**
- * as500-agent runs natively on the host and redirects stderr to a file, so its
- * logs are only readable when that file is bind-mounted into this container.
- */
-export const AGENT_LOG_FILE = env('MONITOR_AGENT_LOG', '/host/as500-agent/agent_err.log');
-
-/**
  * as500-docs writes extracted page images under its own `storage/` tree and
  * records them as repo-relative paths (`storage/documents/1/29/images/x.png`).
  * The inspector can only render them when that tree is bind-mounted here.
@@ -68,7 +62,7 @@ export const LOCK_TIMEOUT_SECONDS = Number(env('LOCK_TIMEOUT_SECONDS', '900'));
 export const LOG_BUFFER_LINES = Math.max(100, Number(env('MONITOR_LOG_LINES', '600')));
 
 /**
- * as500-images runs natively on the GPU host (same arrangement as as500-agent)
+ * as500-images runs natively on the GPU host
  * and appends to `worker.log`. The file is only readable here when that repo
  * is bind-mounted into this container.
  */
@@ -132,7 +126,7 @@ export const COMPONENTS: ComponentDef[] = [
     probe: 'docs-api',
     endpoint: `${DOCS_API_URL}/healthz`,
     logSource: 'docs-api',
-    hint: 'cd ../as500-docs && docker compose up -d --build api',
+    hint: 'docker compose up -d --build docs-api',
   },
   {
     id: 'docs-worker',
@@ -142,7 +136,7 @@ export const COMPONENTS: ComponentDef[] = [
     probe: 'docs-worker',
     endpoint: null,
     logSource: 'docs-worker',
-    hint: 'cd ../as500-docs && docker compose up -d --build worker',
+    hint: 'docker compose up -d --build docs-worker',
   },
   {
     id: 'as500-images',
@@ -182,7 +176,7 @@ export const COMPONENTS: ComponentDef[] = [
     probe: 'agent',
     endpoint: `${AGENT_BASE_URL}/models`,
     logSource: 'agent',
-    hint: 'cd ../as500-agent && .\\start.ps1',
+    hint: 'docker compose up -d --build agent',
   },
   {
     id: 'docker',
@@ -246,9 +240,9 @@ export const LOG_SOURCES: LogSourceDef[] = [
   },
   {
     key: 'agent',
-    label: 'as500-agent (host stderr)',
-    kind: 'file',
-    file: AGENT_LOG_FILE,
+    label: 'as500-agent',
+    kind: 'docker',
+    containerMatch: [['as500', 'agent']],
   },
   {
     key: 'as500-images',
